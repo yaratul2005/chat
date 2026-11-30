@@ -1,0 +1,35 @@
+:root {
+  /* Core Dark & White Surfaces */
+  --bg-void: #060608;
+  --bg-surface: #0e0f14;
+  --bg-elevated: #161821;
+  --bg-glass: rgba(14, 15, 20, 0.78);
+
+  --text-white: #ffffff;
+  --text-soft: #e2e8f0;
+  --text-muted: #94a3b8;
+  --surface-white: #ffffff;
+  --text-on-white: #060608;
+
+  /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.24);
+
+  /* Electric Highlight Accents */
+  --accent-cyan: #22d3ee;
+  --accent-lime: #a3e635;
+  --accent-coral: #fb7185;
+  --accent-violet: #a78bfa;
+
+  /* Typography */
+  --font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --font-body: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Radii & Spacing */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 9999px;
+  --container-max: 1200px;
+}

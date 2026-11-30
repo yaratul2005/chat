@@ -1,0 +1,22 @@
+# Dependencies & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Rust target & debug artifacts
+target/
+backend/target/
+**/*.rs.bk
+
+# Environment & local config
+.env
+.env.local
+.env.*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
