@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap Ubuntu/Debian Azure VM (20.2.233.68) for strangerchat.help
+# Bootstrap Ubuntu/Debian Azure VM (20.2.233.68) for strangerchat.help (No Docker)
 APP_DIR="/var/www/strangerchat"
+export PATH="$HOME/.cargo/bin:$PATH"
 
 sudo apt-get update
 sudo apt-get install -y curl git build-essential pkg-config libssl-dev debian-keyring debian-archive-keyring apt-transport-https
@@ -31,6 +32,7 @@ if [ ! -d "$APP_DIR/.git" ]; then
   sudo chown -R "$USER":"$USER" "$APP_DIR"
   git clone https://github.com/yaratul2005/chat.git "$APP_DIR"
 else
+  sudo chown -R "$USER":"$USER" "$APP_DIR"
   git -C "$APP_DIR" pull --ff-only
 fi
 

@@ -10,6 +10,8 @@ ExecStart=/var/www/strangerchat/backend/target/release/strangerchat-backend
 Restart=always
 RestartSec=3
 Environment=RUST_LOG=info
+Environment=PORT=8080
+Environment=STATIC_DIR=/var/www/strangerchat/frontend/dist
 
 [Install]
 WantedBy=multi-user.target
