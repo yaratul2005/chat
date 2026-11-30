@@ -1,0 +1,19 @@
+strangerchat.help, www.strangerchat.help {
+	encode zstd gzip
+
+	# Proxy WebSocket & health endpoints to Rust Axum backend
+	handle /ws* {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle /health {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# Serve built Vite frontend
+	handle {
+		root * /var/www/strangerchat/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+}

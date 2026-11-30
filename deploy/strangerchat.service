@@ -1,0 +1,15 @@
+[Unit]
+Description=strangerchat.help Rust Axum WebSocket Engine
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/var/www/strangerchat/backend
+ExecStart=/var/www/strangerchat/backend/target/release/strangerchat-backend
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
