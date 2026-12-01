@@ -9,6 +9,13 @@ type Person = {
 };
 type ServerProfile = { id: number; username: string; age: number; gender: Gender; country: string; online: boolean };
 
+async function readApiJson<T>(response: Response): Promise<T> {
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    throw new Error('The server returned the website instead of its API. Update and rebuild the Windows backend from the latest main branch, then restart it.');
+  }
+  return await response.json() as T;
+}
+
 function toPerson(profile: ServerProfile): Person {
   return {
     id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
@@ -113,7 +120,7 @@ export function App() {
     fetch('/api/v1/me', { credentials: 'same-origin' })
       .then(async (response) => {
         if (!response.ok) throw new Error('No active session');
-        return await response.json() as ServerProfile;
+        return await readApiJson<ServerProfile>(response);
       })
       .then((profile) => {
         if (!active) return;
@@ -138,7 +145,7 @@ export function App() {
         const endpoint = filterInbox ? '/api/v1/inbox' : `/api/v1/users${filter === 'All' ? '' : `?gender=${encodeURIComponent(filter)}`}`;
         const response = await fetch(endpoint, { credentials: 'same-origin' });
         if (!response.ok) throw new Error('Could not load people. Try again.');
-        const payload = await response.json() as { users?: ServerProfile[]; conversations?: ServerProfile[] };
+        const payload = await readApiJson<{ users?: ServerProfile[]; conversations?: ServerProfile[] }>(response);
         if (!active) return;
         const profiles = filterInbox ? payload.conversations ?? [] : payload.users ?? [];
         setPeople(profiles.map(toPerson));
@@ -321,7 +328,7 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true }),
     }).then(async (response) => {
-      const result = await response.json() as { user?: ServerProfile; error?: { message?: string } };
+      const result = await readApiJson<{ user?: ServerProfile; error?: { message?: string } }>(response);
       if (!response.ok || !result.user) throw new Error(result.error?.message ?? 'Could not save your profile.');
       setSessionUser(result.user);
       setProfileName(result.user.username);
@@ -346,7 +353,7 @@ export function App() {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: new FormData(event.currentTarget as HTMLFormElement).get('reason'), note: reportNote }),
       });
-      const result = await response.json() as { error?: { message?: string } };
+      const result = await readApiJson<{ error?: { message?: string } }>(response);
       if (!response.ok) throw new Error(result.error?.message ?? 'The report could not be saved.');
       setReported(true);
     } catch (error) {
