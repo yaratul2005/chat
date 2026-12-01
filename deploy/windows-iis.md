@@ -22,7 +22,7 @@ The WebSocket Protocol role service must be installed and enabled for IIS to for
 
 ## Build and run
 
-Install MongoDB Community Server on the same VM as a Windows service. Keep MongoDB bound to loopback and do not open port `27017` in the Azure NSG or Windows Firewall. The backend defaults to `mongodb://127.0.0.1:27017`, database `strangerchat`; override these with `MONGODB_URI` and `MONGODB_DATABASE` if the local instance uses authentication.
+For local storage, install MongoDB Community Server on the same VM as a Windows service. Keep it bound to loopback and do not open port `27017` in the Azure NSG or Windows Firewall. The backend defaults to `mongodb://127.0.0.1:27017`, database `strangerchat`. For Azure DocumentDB, set `MONGODB_URI` to the cluster URI and `MONGODB_DATABASE` to `strangerchat` before starting the backend; keep the URI and password out of Git and allow the VM's outbound address in the cluster firewall.
 
 Start MongoDB before the Rust backend. Stop the existing backend process, pull the reviewed `main` branch, build the SPA, then build and run the Rust server:
 
@@ -56,7 +56,7 @@ cargo build --locked --release
 .\target\release\strangerchat-backend.exe
 ```
 
-Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and expire after 24 hours. A separate HttpOnly `sc_browser` cookie is hashed for browser-level signup limits. MongoDB stores hashed IP identifiers for network-level limits; raw IP addresses and browser fingerprints are not stored. The app allows up to 3 new sessions per browser cookie and 5 per IP per UTC day. Chat messages are stored for up to 24 hours after the latest message, with a maximum of 200 messages per pair; MongoDB TTL indexes remove expired records.
+Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and expire after 29 days without activity. A separate HttpOnly `sc_browser` cookie is hashed for browser-level signup limits. Each username is unique to one session; expired or ended sessions release their username. Authenticated directory requests include offline profiles until their session expires. MongoDB stores hashed IP identifiers for network-level limits; raw IP addresses and browser fingerprints are not stored. The app allows up to 3 new sessions per browser cookie and 5 per IP per UTC day. Chat messages are stored for up to 24 hours after the latest message, with a maximum of 200 messages per pair; MongoDB TTL indexes remove expired records.
 
 For boot startup, schedule `C:\website\deploy\start-strangerchat.ps1` in Task Scheduler (At startup; run whether the user is logged on or not; restart the task after failure). The script binds only to loopback and writes reports under `C:\website\data`.
 

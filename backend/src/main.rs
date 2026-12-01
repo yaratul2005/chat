@@ -30,6 +30,7 @@ use tower_http::services::{ServeDir, ServeFile};
 type ClientId = u64;
 type UserId = u64;
 type Tx = mpsc::Sender<ServerEvent>;
+const SESSION_TTL_SECONDS: u64 = 29 * 24 * 60 * 60;
 
 #[derive(Clone)]
 struct AppState {
@@ -261,6 +262,7 @@ impl MongoStore {
 
     async fn initialize(&self) -> mongodb::error::Result<()> {
         self.database.run_command(doc! { "ping": 1 }).await?;
+        self.sessions.delete_many(doc! { "expires_at": { "$lte": DateTime::now() } }).await?;
         for (collection, name) in [
             ("sessions", "sessions_expiry_ttl"),
             ("signup_limits", "signup_limits_expiry_ttl"),
@@ -271,6 +273,10 @@ impl MongoStore {
                 "indexes": [{ "key": { "expires_at": 1 }, "name": name, "expireAfterSeconds": 0 }]
             }).await?;
         }
+        self.database.run_command(doc! {
+            "createIndexes": "sessions",
+            "indexes": [{ "key": { "profile.username": 1 }, "name": "sessions_username_unique", "unique": true }]
+        }).await?;
         self.database.run_command(doc! {
             "createIndexes": "chat_history",
             "indexes": [{ "key": { "participants": 1, "last_activity_at": -1 }, "name": "chat_participants_activity" }]
@@ -289,6 +295,10 @@ impl MongoStore {
             let Some(token_hash) = record.get_str("_id").ok().map(str::to_string) else { continue };
             let Some(profile_doc) = record.get_document("profile").ok() else { continue };
             let Ok(profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
+            let mut profile = profile;
+            profile.online = false;
+            profile.busy = false;
+            profile.waiting = false;
             let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
             let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(|date| date.timestamp_millis()) else { continue };
             guard.sessions.insert(token_hash, StoredSession {
@@ -518,6 +528,7 @@ async fn create_session(
     drop(guard);
 
     let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.sessions.delete_many(doc! { "expires_at": { "$lte": DateTime::now() } }).await.map_err(|_| ApiError::storage_unavailable())?;
     let day = unix_now() / (24 * 60 * 60);
     if !mongo.consume_signup_limit(&format!("ip:{day}:{request_ip}"), 5).await.map_err(|_| ApiError::storage_unavailable())?
         || !mongo.consume_signup_limit(&format!("browser:{day}:{browser_hash}"), 3).await.map_err(|_| ApiError::storage_unavailable())? {
@@ -527,9 +538,9 @@ async fn create_session(
     let now = Instant::now();
     let country = request_country(&headers, &state);
     let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
-    let expires_at = DateTime::from_millis(unix_now_millis().saturating_add(24 * 60 * 60 * 1000));
+    let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
-    mongo.sessions.insert_one(doc! {
+    if let Err(error) = mongo.sessions.insert_one(doc! {
         "_id": token_hash.as_str(),
         "profile": profile_document,
         "ip_hash": request_ip.as_str(),
@@ -537,7 +548,12 @@ async fn create_session(
         "created_at": DateTime::now(),
         "last_seen_at": DateTime::now(),
         "expires_at": expires_at,
-    }).await.map_err(|_| ApiError::storage_unavailable())?;
+    }).await {
+        if error.to_string().contains("E11000") {
+            return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is already bound to another session."));
+        }
+        return Err(ApiError::storage_unavailable());
+    }
 
     let mut guard = state.inner.lock().await;
     if guard.sessions.values().any(|session| session.profile.username.eq_ignore_ascii_case(&profile.username) && session.expires_at > Instant::now()) {
@@ -547,12 +563,12 @@ async fn create_session(
     }
     guard.sessions.insert(token_hash, StoredSession {
         profile: profile.clone(), ip_hash: request_ip, browser_hash: browser_hash.clone(),
-        expires_at: now + Duration::from_secs(86_400), last_seen: now,
+        expires_at: now + Duration::from_secs(SESSION_TTL_SECONDS), last_seen: now,
     });
     drop(guard);
 
     let secure = if state.secure_cookie { "; Secure" } else { "" };
-    let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400{secure}");
+    let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}{secure}");
     let mut response = (StatusCode::CREATED, Json(json!({ "user": profile }))).into_response();
     response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
     if existing_browser_token.is_none() {
@@ -562,9 +578,14 @@ async fn create_session(
     Ok(response)
 }
 
-async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Profile>, ApiError> {
+async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let profile = authenticated_profile(&headers, &state).await?;
-    Ok(Json(profile))
+    let token = session_token_from_headers(&headers).ok_or_else(ApiError::unauthorized)?;
+    let secure = if state.secure_cookie { "; Secure" } else { "" };
+    let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}{secure}");
+    let mut response = Json(profile).into_response();
+    response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
+    Ok(response)
 }
 
 async fn update_me(
@@ -581,7 +602,8 @@ async fn update_me(
     };
     let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
     let mut guard = state.inner.lock().await;
-    let current = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?.profile.clone();
+    let current_session = guard.sessions.get(&token_hash).cloned().ok_or_else(ApiError::unauthorized)?;
+    let current = current_session.profile.clone();
     let username = match input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => validate_username(value)?,
         None => current.username.clone(),
@@ -593,13 +615,29 @@ async fn update_me(
     session.profile.username = username;
     session.profile.age = input.age;
     session.profile.gender = gender.to_string();
+    session.last_seen = Instant::now();
+    session.expires_at = session.last_seen + Duration::from_secs(SESSION_TTL_SECONDS);
     let profile = session.profile.clone();
+    let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     drop(guard);
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
-    state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.update_one(
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.sessions.delete_many(doc! { "expires_at": { "$lte": DateTime::now() } }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let update = mongo.sessions.update_one(
         doc! { "_id": token_hash.as_str() },
-        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now() } },
-    ).await.map_err(|_| ApiError::storage_unavailable())?;
+        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now(), "expires_at": expires_at } },
+    ).await;
+    if let Err(error) = update {
+        let mut guard = state.inner.lock().await;
+        if let Some(session) = guard.sessions.get_mut(&token_hash) {
+            *session = current_session;
+        }
+        drop(guard);
+        if error.to_string().contains("E11000") {
+            return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is already bound to another session."));
+        }
+        return Err(ApiError::storage_unavailable());
+    }
     Ok(Json(json!({ "user": profile })))
 }
 
@@ -644,15 +682,17 @@ async fn list_users(
     let now = Instant::now();
     for session in guard.sessions.values() {
         let user_id = session.profile.id;
-        if user_id == current.id || session.expires_at <= now || now.duration_since(session.last_seen) > Duration::from_secs(30) || !user_ids.insert(user_id) { continue; }
+        if user_id == current.id || session.expires_at <= now || !user_ids.insert(user_id) { continue; }
         if guard.blocks.contains(&(current.id, user_id)) || guard.blocks.contains(&(user_id, current.id)) { continue; }
         let mut profile = session.profile.clone();
         if query.gender.as_deref().is_some_and(|gender| !profile.gender.eq_ignore_ascii_case(gender)) { continue; }
+        profile.online = guard.clients.values().any(|client| client.user_id == user_id);
         profile.busy = guard.clients.iter().any(|(client_id, client)| client.user_id == user_id && guard.pairs.contains_key(client_id));
         profile.waiting = guard.waiting.iter().any(|client_id| guard.clients.get(client_id).is_some_and(|client| client.user_id == user_id));
         users.push(profile);
     }
-    let online_count = users.len();
+    users.sort_by(|left, right| right.online.cmp(&left.online).then_with(|| left.username.cmp(&right.username)));
+    let online_count = users.iter().filter(|profile| profile.online).count();
     Ok(Json(UsersResponse { users, online_count }))
 }
 
@@ -861,6 +901,7 @@ async fn ws_handler(
         }
         if let Some(session) = guard.sessions.get_mut(&session_hash) {
             session.last_seen = Instant::now();
+            session.expires_at = session.last_seen + Duration::from_secs(SESSION_TTL_SECONDS);
             let country = request_country(&headers, &state);
             if session.profile.country == "ZZ" && country != "ZZ" { session.profile.country = country; }
         }
@@ -881,7 +922,7 @@ async fn ws_handler(
     let Some(mongo) = state.mongo.as_ref() else { return ApiError::storage_unavailable().into_response() };
     if mongo.sessions.update_one(
         doc! { "_id": session_hash.as_str() },
-        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now() } },
+        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now(), "expires_at": DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64)) } },
     ).await.is_err() {
         return ApiError::storage_unavailable().into_response();
     }
@@ -1179,22 +1220,30 @@ async fn authenticated_profile(headers: &HeaderMap, state: &AppState) -> Result<
         let country = request_country(headers, state);
         if let Some(session) = guard.sessions.get_mut(&token_hash) {
             session.last_seen = Instant::now();
+            session.expires_at = session.last_seen + Duration::from_secs(SESSION_TTL_SECONDS);
             if session.profile.country == "ZZ" && country != "ZZ" { session.profile.country = country; }
             session.profile.clone()
         } else { return Err(ApiError::unauthorized()); }
     };
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.update_one(
-        doc! { "_id": token_hash.as_str() }, doc! { "$set": { "last_seen_at": DateTime::now(), "profile": profile_document } },
+        doc! { "_id": token_hash.as_str() }, doc! { "$set": { "last_seen_at": DateTime::now(), "profile": profile_document, "expires_at": DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64)) } },
     ).await.map_err(|_| ApiError::storage_unavailable())?;
     Ok(profile)
 }
 
 fn token_hash_from_headers(headers: &HeaderMap) -> Option<String> {
-    let cookie = headers.get(COOKIE)?.to_str().ok()?;
-    let token = cookie.split(';').filter_map(|item| item.trim().split_once('=')).find_map(|(name, value)| (name == "sc_session").then_some(value))?;
+    let token = session_token_from_headers(headers)?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
-    Some(hash_token(token))
+    Some(hash_token(&token))
+}
+
+fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(COOKIE)?.to_str().ok()?;
+    let token = cookie.split(';').filter_map(|item| item.trim().split_once('='))
+        .find_map(|(name, value)| (name == "sc_session").then_some(value))?;
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    Some(token.to_string())
 }
 
 async fn bound_session_hash(headers: &HeaderMap, state: &AppState) -> Option<String> {
@@ -1327,7 +1376,7 @@ fn unix_now_millis() -> i64 {
 
 fn instant_from_epoch_millis(timestamp: i64) -> Instant {
     let now = Instant::now();
-    let difference = timestamp.abs_diff(unix_now_millis()).min((48 * 60 * 60 * 1000) as u64);
+    let difference = timestamp.abs_diff(unix_now_millis()).min(SESSION_TTL_SECONDS * 1000);
     let duration = Duration::from_millis(difference);
     if timestamp >= unix_now_millis() { now.checked_add(duration).unwrap_or(now) }
     else { now.checked_sub(duration).unwrap_or(now) }

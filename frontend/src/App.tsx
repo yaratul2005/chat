@@ -26,7 +26,7 @@ function toPerson(profile: ServerProfile): Person {
   return {
     id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
-    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Previous chat', unread: 0, messages: [],
+    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: 0, messages: [],
   };
 }
 
@@ -192,6 +192,29 @@ export function App() {
   }, [sessionUser]);
 
   useEffect(() => {
+    if (!sessionUser) return;
+    const timer = window.setInterval(() => {
+      void fetch('/api/v1/me', { credentials: 'same-origin' }).then((response) => {
+        if (response.status === 401) {
+          setSessionUser(null);
+          setProfileOpen(true);
+        }
+      }).catch(() => {});
+    }, 12 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionUser?.id]);
+
+  useEffect(() => {
+    if (!sessionUser || filterInbox) return;
+    const timer = window.setInterval(() => setDirectoryReload((value) => value + 1), 6 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionUser?.id, filterInbox]);
+
+  useEffect(() => {
+    if (!filterInbox) setOnlineUserCount(onlinePeople.length);
+  }, [onlinePeople, filterInbox]);
+
+  useEffect(() => {
     let active = true;
     fetch('/api/v1/me', { credentials: 'same-origin' })
       .then(async (response) => {
@@ -270,6 +293,7 @@ export function App() {
 
   function openConversation(person: Person) {
     if (person.busy && !filterInbox) { setNotice('That person is already in a chat.'); return; }
+    if (!person.online && !filterInbox) { setNotice(`${person.name} is offline right now.`); return; }
     setActiveId(person.id);
     if (filterInbox && randomPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
       setRandomMode(true);
@@ -332,8 +356,15 @@ export function App() {
     try {
       const data = JSON.parse(frame.data) as MatchmakerEvent;
       if (data.type === 'presence') {
-        setOnlinePeople(data.users.map(toPerson));
-        setOnlineUserCount(data.online_count);
+        const presentPeople = data.users.map(toPerson);
+        const presentIds = new Set(presentPeople.map((person) => person.id));
+        setOnlinePeople((current) => {
+          const offlinePeople = current.filter((person) => !presentIds.has(person.id)).map((person) => person.online
+            ? { ...person, online: false, busy: false, waiting: false, lastSeen: 'Offline' }
+            : person);
+          const next = [...presentPeople, ...offlinePeople];
+          return next;
+        });
         setDirectoryError('');
       } else if (data.type === 'queued') {
         setQueuePosition(data.position);
@@ -549,7 +580,7 @@ export function App() {
       <div className="footer-links"><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Safety</button><a href="https://github.com/yaratul2005/chat" target="_blank" rel="noreferrer">GitHub ↗</a></div>
     </footer>
 
-    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">Good conversations<br />start with hello.</h2><p>Choose a name and we'll find a friendly face to start with. You can stay anonymous.</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" /><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Sessions expire after 24 hours; chat history is kept for up to 24 hours.</div></section></div>}
+    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">Good conversations<br />start with hello.</h2><p>Choose a name and we'll find a friendly face to start with. You can stay anonymous.</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" /><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Session stays available for 29 days after your last activity; chat history is kept for up to 24 hours.</div></section></div>}
 
     {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Thanks for helping keep chat safe</span><h2 id="report-title">Report received</h2><p>Your report has been saved for moderation review. Reports that someone may be under 18 immediately restrict that account pending review.</p><div className="report-actions"><button className="secondary-button" onClick={blockActivePerson}>Block {activePerson.name}</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={submitReport}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><label className="field-label" htmlFor="report-note">Additional details (optional)</label><textarea className="text-field report-note" id="report-note" value={reportNote} onChange={(event) => setReportNote(event.target.value)} maxLength={1000} rows={3} placeholder="Share relevant context" />{reportError && <p className="field-error" role="alert">{reportError}</p>}<button className="primary-button report-submit" type="submit" disabled={reportSaving}>{reportSaving ? 'Sending…' : 'Send report'}</button></form></>}</section></div>}
 
