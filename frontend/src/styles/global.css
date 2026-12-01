@@ -119,11 +119,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .conversation-context { min-height: 39px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 5px 14px; color: var(--muted); background: var(--surface); font-size: 10px; text-align: center; }
 .context-lock { display: inline-flex; color: var(--accent); }
 .conversation-context button { padding: 0; border: 0; color: var(--accent); background: transparent; font-size: 10px; font-weight: 650; cursor: pointer; white-space: nowrap; }
-.msg-system { align-self: center; max-width: min(90%, 540px); margin: 5px 0 12px; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); background: var(--surface-raised); font-size: 10px; text-align: center; }
+.msg-system { align-self: center; max-width: min(90%, 540px); max-height: 100px; overflow: hidden; margin: 5px 0 12px; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); background: var(--surface-raised); font-size: 10px; text-align: center; transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, padding 300ms ease, border-width 300ms ease, transform 240ms ease; }
+.conversation.has-user-message .msg-system { max-height: 0; margin-block: 0; padding-block: 0; border-width: 0; opacity: 0; transform: translateY(-5px); pointer-events: none; }
 .chat-body { width: min(100%, 820px); min-height: 0; flex: 1; display: flex; flex-direction: column; overflow-y: auto; margin: 0 auto; padding: 24px 44px 28px; }
 .day-divider { display: flex; align-items: center; gap: 12px; margin: 0 auto 23px; color: var(--muted); font-size: 9px; }
 .day-divider span { width: 32px; height: 1px; background: var(--line); }
-.match-intro { align-self: center; display: flex; align-items: center; gap: 12px; margin: 4px 0 25px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface-raised); }
+.match-intro { align-self: center; display: flex; align-items: center; gap: 12px; max-height: 100px; overflow: hidden; margin: 4px 0 25px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface-raised); transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, padding 300ms ease, border-width 300ms ease, transform 240ms ease; }
+.conversation.has-user-message .match-intro { max-height: 0; margin-block: 0; padding-block: 0; border-width: 0; opacity: 0; transform: translateY(-7px); pointer-events: none; }
 .match-intro > div { display: flex; flex-direction: column; gap: 3px; }
 .match-intro strong { font-size: 11px; }
 .match-intro > div span { color: var(--muted); font-size: 10px; }
@@ -144,7 +146,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .typing-indicator em { color: var(--muted); font-size: 9px; font-style: normal; }
 .conversation-empty { align-self: center; display: flex; flex-direction: column; align-items: center; margin: auto 0; padding: 24px; text-align: center; }
 .composer-wrap { width: min(100%, 820px); margin: 0 auto; padding: 0 32px max(16px, env(safe-area-inset-bottom)); }
-.composer-suggestions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin: 0 0 10px 2px; color: var(--muted); font-size: 9px; }
+.composer-suggestions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; max-height: 48px; overflow: hidden; margin: 0 0 10px 2px; color: var(--muted); font-size: 9px; transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, transform 240ms ease; }
+.conversation.has-user-message .composer-suggestions { max-height: 0; margin: 0; opacity: 0; transform: translateY(-5px); pointer-events: none; }
 .composer-suggestions button { min-height: 27px; padding: 0 9px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); background: var(--surface-raised); font-size: 9px; cursor: pointer; }
 .composer-suggestions button:hover { border-color: var(--accent); color: var(--text); }
 .composer { min-height: 54px; display: flex; align-items: flex-end; gap: 4px; padding: 7px; border: 1px solid var(--line); border-radius: 15px; background: var(--surface-raised); transition: border-color var(--fast); }

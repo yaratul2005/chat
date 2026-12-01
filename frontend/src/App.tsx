@@ -287,6 +287,7 @@ export function App() {
   const activePerson: Person = randomMode
     ? { ...(randomPeer ?? { ...selectedPerson, id: -1, name: 'Stranger', age: 0 }), messages: randomMessages, online: randomStatus === 'matched' }
     : selectedPerson;
+  const hasSentMessage = activePerson.messages.some((message) => message.from === 'me');
   const unreadTotal = inboxCount;
   const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
     return filterInbox || filter === 'All' || person.gender === filter;
@@ -555,7 +556,7 @@ export function App() {
         <footer className="directory-footer"><span><Icon name="shield" size={15} /> Your safety comes first</span><button onClick={() => setNotice('You are chatting anonymously. Be kind and look out for each other.')}>Safety tips</button></footer>
       </section>
 
-      <section className={`conversation${mobileChatOpen ? ' conversation-mobile-open' : ''}`} aria-label="Conversation">
+      <section className={`conversation${mobileChatOpen ? ' conversation-mobile-open' : ''}${hasSentMessage ? ' has-user-message' : ''}`} aria-label="Conversation">
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
