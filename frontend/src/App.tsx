@@ -28,7 +28,6 @@ const initialPeople: Person[] = [
   { id: 6, name: 'Leo', age: 29, gender: 'Male', country: 'Japan', countryCode: 'JP', online: false, color: 'slate', interests: ['Running', 'Travel'], lastSeen: '1 hr ago', unread: 0, messages: [] },
 ];
 
-const matchInterests = ['Music', 'Gaming', 'Tech', 'Books', 'Travel'];
 type MatchmakerEvent =
   | { type: 'queued'; position: number; online_users: number }
   | { type: 'matched'; session_id: string; common_interests: string[] }
@@ -84,15 +83,12 @@ export function App() {
   const [randomMode, setRandomMode] = useState(false);
   const [randomStatus, setRandomStatus] = useState<'idle' | 'connecting' | 'queued' | 'matched' | 'disconnected'>('idle');
   const [queuePosition, setQueuePosition] = useState(0);
-  const [onlineCount, setOnlineCount] = useState<number | null>(null);
   const [randomMessages, setRandomMessages] = useState<Message[]>([]);
-  const [selectedInterests, setSelectedInterests] = useState<string[]>([]);
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const typingTimerRef = useRef<number | null>(null);
   const [section, setSection] = useState<'people' | 'inbox'>('people');
   const [filter, setFilter] = useState<'All' | Gender>('All');
-  const [query, setQuery] = useState('');
   const [draft, setDraft] = useState('');
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [dark, setDark] = useState(() => localStorage.getItem('strangerchat-theme') === 'dark' || (!localStorage.getItem('strangerchat-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches));
@@ -107,17 +103,6 @@ export function App() {
   });
   const [notice, setNotice] = useState('');
   const [filterInbox, setFilterInbox] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    const loadHealth = () => fetch('/health')
-      .then((response) => response.ok ? response.json() as Promise<{ online_users: number }> : null)
-      .then((health) => { if (active && health) setOnlineCount(health.online_users); })
-      .catch(() => { if (active) setOnlineCount(null); });
-    void loadHealth();
-    const interval = window.setInterval(loadHealth, 15000);
-    return () => { active = false; window.clearInterval(interval); };
-  }, []);
 
   useEffect(() => () => {
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
@@ -143,10 +128,9 @@ export function App() {
   const unreadTotal = people.reduce((sum, person) => sum + person.unread, 0);
   const visiblePeople = useMemo(() => people.filter((person) => {
     const matchesGender = filter === 'All' || person.gender === filter;
-    const matchesQuery = `${person.name} ${person.country} ${person.interests.join(' ')}`.toLowerCase().includes(query.toLowerCase());
     const matchesInbox = !filterInbox || person.messages.length > 0;
-    return matchesGender && matchesQuery && matchesInbox;
-  }), [filter, filterInbox, people, query]);
+    return matchesGender && matchesInbox;
+  }), [filter, filterInbox, people]);
 
   function openConversation(person: Person) {
     setRandomMode(false);
@@ -195,7 +179,7 @@ export function App() {
       if (socketRef.current !== socket) return;
       setRandomStatus('queued');
       setRandomMessages([{ id: Date.now(), text: 'Connected. Looking for someone to talk with…', from: 'system', time: '' }]);
-      socket.send(JSON.stringify({ type: 'find_match', interests: selectedInterests }));
+      socket.send(JSON.stringify({ type: 'find_match', interests: [] }));
     };
     socket.onmessage = (frame) => {
       if (socketRef.current !== socket) return;
@@ -203,7 +187,6 @@ export function App() {
         const data = JSON.parse(frame.data) as MatchmakerEvent;
         if (data.type === 'queued') {
           setQueuePosition(data.position);
-          setOnlineCount(data.online_users);
           setRandomStatus('queued');
           setRandomMessages([{ id: Date.now(), text: data.online_users <= 1 ? 'You’re first in line. Keep this window open while we wait for someone to join.' : `You’re #${data.position} in line. We’ll connect you as soon as someone is available.`, from: 'system', time: '' }]);
         } else if (data.type === 'matched') {
@@ -285,23 +268,20 @@ export function App() {
         <button className="rail-button theme-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /><span>Theme</span></button>
         <button className="profile-avatar" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button>
       </div>
+      <div className="rail-mobile-actions">
+        <button className="icon-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /></button>
+        <button className="profile-avatar" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button>
+      </div>
     </aside>
 
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
-        <div className="directory-tools">
-          <div className="directory-heading"><div><span className="eyebrow">A little less alone</span><h1>{section === 'people' ? 'People' : 'Inbox'}<span className={`online-total${onlineCount === null ? ' server-offline' : ''}`}><i />{onlineCount === null ? 'Server offline' : `${onlineCount} connected`}</span></h1></div><div className="mobile-header-actions"><button className="icon-button mobile-theme" onClick={() => setDark((value) => !value)} aria-label="Toggle theme"><Icon name={dark ? 'sun' : 'moon'} /></button><button className="profile-avatar mobile-profile" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button></div></div>
-          <p>{section === 'people' ? 'Sample profiles to explore, plus a live random chat.' : 'Preview conversations. Live chat is one-to-one and anonymous.'}</p>
-          <button className="random-start-button" onClick={startRandomChat}><Icon name="people" size={17} /><span>Start a random chat</span><span className="random-arrow">→</span></button>
-          <div className="interest-picker"><span>Match by interest</span><div>{matchInterests.map((interest) => <button key={interest} className={selectedInterests.includes(interest) ? 'interest-selected' : ''} aria-pressed={selectedInterests.includes(interest)} onClick={() => setSelectedInterests((current) => current.includes(interest) ? current.filter((item) => item !== interest) : [...current, interest])}>{interest}</button>)}</div></div>
-          <label className="search-box"><Icon name="search" size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search people" aria-label="Search people" />{query && <button onClick={() => setQuery('')} aria-label="Clear search"><Icon name="close" size={16} /></button>}<kbd>/</kbd></label>
-        </div>
         <header className="directory-header">
           <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{people.length}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>
-          {visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name="search" /></span><strong>No one found</strong><p>Try another name or filter.</p><button onClick={() => { setQuery(''); setFilter('All'); }}>Clear filters</button></div>}
+          {visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name="search" /></span><strong>No one found</strong><p>Try another filter.</p><button onClick={() => { setFilter('All'); setFilterInbox(false); setSection('people'); }}>Clear filters</button></div>}
         </div>
         <footer className="directory-footer"><span><Icon name="shield" size={15} /> Your safety comes first</span><button onClick={() => setNotice('You are chatting anonymously. Be kind and look out for each other.')}>Safety tips</button></footer>
       </section>
