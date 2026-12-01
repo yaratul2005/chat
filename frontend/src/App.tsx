@@ -278,6 +278,7 @@ export function App() {
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
         <button className={`rail-button${section === 'people' ? ' rail-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); }} aria-label="Discover people" aria-current={section === 'people' ? 'page' : undefined}><Icon name="people" /><span>Discover</span></button>
+        <button className="rail-button mobile-random" onClick={startRandomChat} aria-label="Start a random chat"><Icon name="chat" /><span>Chat</span></button>
         <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); }} aria-label="Open inbox" aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className="rail-badge" />}</button>
       </nav>
       <div className="rail-bottom">
@@ -289,7 +290,7 @@ export function App() {
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
         <header className="directory-header">
-          <div className="directory-heading"><div><span className="eyebrow">A little less alone</span><h1>{section === 'people' ? 'People' : 'Inbox'}<span className={`online-total${onlineCount === null ? ' server-offline' : ''}`}><i />{onlineCount === null ? 'Server offline' : `${onlineCount} connected`}</span></h1></div><button className="icon-button mobile-theme" onClick={() => setDark((value) => !value)} aria-label="Toggle theme"><Icon name={dark ? 'sun' : 'moon'} /></button></div>
+          <div className="directory-heading"><div><span className="eyebrow">A little less alone</span><h1>{section === 'people' ? 'People' : 'Inbox'}<span className={`online-total${onlineCount === null ? ' server-offline' : ''}`}><i />{onlineCount === null ? 'Server offline' : `${onlineCount} connected`}</span></h1></div><div className="mobile-header-actions"><button className="icon-button mobile-theme" onClick={() => setDark((value) => !value)} aria-label="Toggle theme"><Icon name={dark ? 'sun' : 'moon'} /></button><button className="profile-avatar mobile-profile" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button></div></div>
           <p>{section === 'people' ? 'Sample profiles to explore, plus a live random chat.' : 'Preview conversations. Live chat is one-to-one and anonymous.'}</p>
           <button className="random-start-button" onClick={startRandomChat}><Icon name="people" size={17} /><span>Start a random chat</span><span className="random-arrow">→</span></button>
           <div className="interest-picker"><span>Match by interest</span><div>{matchInterests.map((interest) => <button key={interest} className={selectedInterests.includes(interest) ? 'interest-selected' : ''} aria-pressed={selectedInterests.includes(interest)} onClick={() => setSelectedInterests((current) => current.includes(interest) ? current.filter((item) => item !== interest) : [...current, interest])}>{interest}</button>)}</div></div>
