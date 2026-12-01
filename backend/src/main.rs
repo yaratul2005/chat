@@ -290,7 +290,7 @@ impl MongoStore {
             let Some(profile_doc) = record.get_document("profile").ok() else { continue };
             let Ok(profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
             let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
-            let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(DateTime::timestamp_millis) else { continue };
+            let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(|date| date.timestamp_millis()) else { continue };
             guard.sessions.insert(token_hash, StoredSession {
                 profile,
                 ip_hash,
@@ -354,7 +354,7 @@ impl MongoStore {
         self.chat_history.update_one(
             doc! { "_id": conversation_id },
             doc! {
-                "$setOnInsert": { "participants": [lo as i64, hi as i64], "profiles": profiles, "created_at": now },
+                "$setOnInsert": { "participants": [lo as i64, hi as i64], "profiles": profiles.to_vec(), "created_at": now },
                 "$set": { "expires_at": expires_at, "last_activity_at": now },
                 "$push": { "messages": { "$each": [message], "$slice": -200 } },
             },
@@ -965,17 +965,15 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             if trimmed.is_empty() || trimmed.chars().count() > 2000 { return; }
             let prepared = {
                 let mut guard = state.inner.lock().await;
-                let Some(client) = guard.clients.get(&client_id) else { return };
-                let sender_id = client.user_id;
-                let session_hash = client.session_hash.clone();
-                if !guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now()) { return; }
+                let Some((sender_id, sender_session_hash)) = guard.clients.get(&client_id)
+                    .map(|client| (client.user_id, client.session_hash.clone())) else { return };
+                if !guard.sessions.get(&sender_session_hash).is_some_and(|session| session.expires_at > Instant::now()) { return; }
                 if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) { return; }
                 let Some(peer_id) = guard.pairs.get(&client_id).copied() else { return };
                 let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
                 if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
                 let Some(sender) = profile_for_user(&guard, sender_id) else { return };
                 let Some(recipient) = profile_for_user(&guard, peer_user_id) else { return };
-                let sender_session_hash = client.session_hash.clone();
                 let peer_session_hash = guard.clients.get(&peer_id).map(|peer| peer.session_hash.clone());
                 let Some(peer_session_hash) = peer_session_hash else { return };
                 let Some(sender_session) = guard.sessions.get(&sender_session_hash) else { return };
