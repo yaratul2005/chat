@@ -28,8 +28,15 @@ Start MongoDB before the Rust backend. Stop the existing backend process, pull t
 
 ```powershell
 cd C:\website
-if ((Test-Path .\backend\Cargo.lock) -and -not (git ls-files --error-unmatch backend/Cargo.lock 2>$null)) {
-    Move-Item .\backend\Cargo.lock .\backend\Cargo.lock.local-backup
+if (Test-Path .\backend\Cargo.lock) {
+    $lockTracked = git ls-files --error-unmatch backend/Cargo.lock 2>$null
+    $lockBackup = ".\backend\Cargo.lock.local-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    if ($lockTracked -and (git status --porcelain -- backend/Cargo.lock)) {
+        Copy-Item .\backend\Cargo.lock $lockBackup
+        git restore --source=HEAD --staged --worktree -- .\backend\Cargo.lock
+    } elseif (-not $lockTracked) {
+        Move-Item .\backend\Cargo.lock $lockBackup
+    }
 }
 git pull --ff-only origin main
 cd .\frontend
@@ -43,8 +50,8 @@ $env:STATIC_DIR = "C:\website\frontend\dist"
 $env:PUBLIC_ORIGIN = "https://strangerchat.help"
 $env:TRUST_CLOUDFLARE_HEADERS = "true"
 $env:REPORTS_PATH = "C:\website\data\moderation-reports.jsonl"
-$env:MONGODB_URI = "mongodb://127.0.0.1:27017"
-$env:MONGODB_DATABASE = "strangerchat"
+if (-not $env:MONGODB_URI) { $env:MONGODB_URI = "mongodb://127.0.0.1:27017" }
+if (-not $env:MONGODB_DATABASE) { $env:MONGODB_DATABASE = "strangerchat" }
 cargo build --locked --release
 .\target\release\strangerchat-backend.exe
 ```
