@@ -424,9 +424,13 @@ async fn main() {
     }
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
+    let home_file = format!("{static_dir}/Home/index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_file));
 
     let app = Router::new()
+        .route_service("/", ServeFile::new(home_file.clone()))
+        .route_service("/Home", ServeFile::new(home_file.clone()))
+        .route_service("/Home/", ServeFile::new(home_file))
         .route("/health", get(health))
         .route("/healthz", get(health))
         .route("/readyz", get(health))
