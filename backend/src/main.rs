@@ -96,6 +96,7 @@ enum ClientEvent {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerEvent {
+    Presence { users: Vec<Profile>, online_count: usize },
     Queued { position: usize, online_users: usize },
     Matched {
         session_id: String,
@@ -513,6 +514,7 @@ async fn create_report(
             send_event(&mut guard, client_id, ServerEvent::SessionEnded);
             guard.clients.remove(&client_id);
         }
+        broadcast_presence(&mut guard);
     }
     Ok(Json(json!({ "received": true })))
 }
@@ -558,6 +560,7 @@ async fn update_block(state: AppState, headers: HeaderMap, target_id: UserId, bl
             send_event(&mut guard, client_id, ServerEvent::StrangerLeft);
         }
     }
+    broadcast_presence(&mut guard);
     Ok(())
 }
 
@@ -581,6 +584,11 @@ async fn ws_handler(
         if !consume_rate_limit(&mut guard, &format!("ws:{user_id}:{request_ip}"), 10, Duration::from_secs(60)) {
             return ApiError::rate_limited().into_response();
         }
+        if let Some(session) = guard.sessions.get_mut(&session_hash) {
+            session.last_seen = Instant::now();
+            let country = request_country(&headers, &state);
+            if session.profile.country == "ZZ" && country != "ZZ" { session.profile.country = country; }
+        }
         if guard.clients.values().any(|client| client.user_id == user_id) {
             return (StatusCode::CONFLICT, Json(json!({ "error": { "code": "already_connected", "message": "This session already has an active chat connection." } }))).into_response();
         }
@@ -598,7 +606,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
     let valid_session = {
         let mut guard = state.inner.lock().await;
         let valid_session = guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now());
-        if valid_session { guard.clients.insert(client_id, ClientEntry { tx, user_id, session_hash: session_hash.clone(), interests: Vec::new() }); }
+        if valid_session {
+            if let Some(session) = guard.sessions.get_mut(&session_hash) { session.last_seen = Instant::now(); }
+            guard.clients.insert(client_id, ClientEntry { tx, user_id, session_hash: session_hash.clone(), interests: Vec::new() });
+            broadcast_presence(&mut guard);
+        }
         valid_session
     };
     if !valid_session { let _ = socket.send(Message::Close(None)).await; return; }
@@ -710,11 +722,63 @@ fn send_event(state: &mut MatchmakerState, client_id: ClientId, event: ServerEve
     }
 }
 
+fn broadcast_presence(state: &mut MatchmakerState) {
+    let mut profiles = HashMap::new();
+    for client in state.clients.values() {
+        profiles.entry(client.user_id).or_insert_with(|| profile_for_user(state, client.user_id));
+    }
+    let busy_users = state.pairs.keys().filter_map(|client_id| state.clients.get(client_id).map(|client| client.user_id)).collect::<HashSet<_>>();
+    let waiting_users = state.waiting.iter().filter_map(|client_id| state.clients.get(client_id).map(|client| client.user_id)).collect::<HashSet<_>>();
+    for (user_id, profile) in &mut profiles {
+        if let Some(profile) = profile {
+            profile.online = true;
+            profile.busy = busy_users.contains(user_id);
+            profile.waiting = waiting_users.contains(user_id);
+        }
+    }
+    let recipients = state.clients.iter().map(|(client_id, client)| (*client_id, client.user_id)).collect::<Vec<_>>();
+    let events = recipients.into_iter().map(|(recipient_id, recipient_user_id)| {
+        let users = profiles.iter().filter_map(|(user_id, profile)| {
+            if *user_id == recipient_user_id
+                || state.blocks.contains(&(recipient_user_id, *user_id))
+                || state.blocks.contains(&(*user_id, recipient_user_id)) { return None; }
+            profile.clone()
+        }).collect::<Vec<_>>();
+        let online_count = users.len();
+        (recipient_id, ServerEvent::Presence { users, online_count })
+    }).collect::<Vec<_>>();
+    for (recipient_id, event) in events { send_event(state, recipient_id, event); }
+}
+
 async fn enqueue_or_match(client_id: ClientId, interests: Vec<String>, target_user_id: Option<UserId>, state: &AppState) {
     let mut guard = state.inner.lock().await;
     let Some(client_user_id) = guard.clients.get(&client_id).map(|client| client.user_id) else { return };
     if let Some(entry) = guard.clients.get_mut(&client_id) { entry.interests = interests.clone(); }
     guard.waiting.retain(|waiting_id| *waiting_id != client_id);
+
+    if let Some(target_user_id) = target_user_id {
+        let target_client_id = guard.clients.iter().find_map(|(candidate_id, candidate)| {
+            (candidate.user_id == target_user_id && *candidate_id != client_id && !guard.pairs.contains_key(candidate_id)
+                && !guard.blocks.contains(&(client_user_id, target_user_id))
+                && !guard.blocks.contains(&(target_user_id, client_user_id)))
+                .then_some(*candidate_id)
+        });
+        if let Some(peer_id) = target_client_id {
+            guard.waiting.retain(|waiting_id| *waiting_id != peer_id);
+            let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
+            let Some(peer_profile) = profile_for_user(&guard, peer_user_id) else { return };
+            let Some(client_profile) = profile_for_user(&guard, client_user_id) else { return };
+            guard.pairs.insert(client_id, peer_id);
+            guard.pairs.insert(peer_id, client_id);
+            let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
+            send_event(&mut guard, client_id, ServerEvent::Matched { session_id: session_id.clone(), common_interests: Vec::new(), peer: peer_profile });
+            if guard.pairs.contains_key(&peer_id) {
+                send_event(&mut guard, peer_id, ServerEvent::Matched { session_id, common_interests: Vec::new(), peer: client_profile });
+            }
+            broadcast_presence(&mut guard);
+            return;
+        }
+    }
 
     let mut fallback_idx = None;
     let mut overlap_idx = None;
@@ -747,6 +811,7 @@ async fn enqueue_or_match(client_id: ClientId, interests: Vec<String>, target_us
             if guard.pairs.contains_key(&peer_id) {
                 send_event(&mut guard, peer_id, ServerEvent::Matched { session_id, common_interests: common, peer: client_profile });
             }
+            broadcast_presence(&mut guard);
             return;
         }
     }
@@ -758,6 +823,7 @@ async fn enqueue_or_match(client_id: ClientId, interests: Vec<String>, target_us
     let position = guard.waiting.len();
     let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>().len();
     send_event(&mut guard, client_id, ServerEvent::Queued { position, online_users });
+    broadcast_presence(&mut guard);
 }
 
 async fn unpair_client(client_id: ClientId, state: &AppState, notify_peer: bool) {
@@ -775,6 +841,7 @@ async fn cleanup_client(client_id: ClientId, state: &AppState) {
     unpair_client(client_id, state, true).await;
     let mut guard = state.inner.lock().await;
     guard.clients.remove(&client_id);
+    broadcast_presence(&mut guard);
 }
 
 async fn authenticated_profile(headers: &HeaderMap, state: &AppState) -> Result<Profile, ApiError> {

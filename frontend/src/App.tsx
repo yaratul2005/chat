@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import emojiFlags from 'emoji-flags';
 
 type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean };
@@ -21,14 +22,16 @@ async function readApiJson<T>(response: Response): Promise<T> {
 }
 
 function toPerson(profile: ServerProfile): Person {
+  const country = profile.country === 'ZZ' ? undefined : emojiFlags.countryCode(profile.country);
   return {
     id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
-    country: profile.country === 'ZZ' ? 'Unknown' : profile.country, countryCode: profile.country,
+    country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
     online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: 'Online', unread: 0, messages: [],
   };
 }
 
 type MatchmakerEvent =
+  | { type: 'presence'; users: ServerProfile[]; online_count: number }
   | { type: 'queued'; position: number; online_users: number }
   | { type: 'matched'; session_id: string; common_interests: string[]; peer: ServerProfile }
   | { type: 'message'; from: 'stranger'; text: string; ts: number }
@@ -69,10 +72,11 @@ function Avatar({ person, small = false }: { person: Pick<Person, 'name' | 'colo
 
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
   const latest = person.messages.at(-1);
-  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active} disabled={(person.busy || !person.waiting) && !showPreview}>
+  const countryFlag = emojiFlags.countryCode(person.countryCode)?.emoji;
+  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active} disabled={person.busy && !showPreview}>
     <Avatar person={person} />
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online && !person.busy ? 'presence-label is-online' : 'presence-label'}>{person.busy ? 'In a chat' : person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online && !person.busy ? 'presence-label is-online' : 'presence-label'}>{person.busy ? 'In a chat' : person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
@@ -81,14 +85,19 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
 
 export function App() {
   const [people, setPeople] = useState<Person[]>([]);
+  const [onlinePeople, setOnlinePeople] = useState<Person[]>([]);
   const [activeId, setActiveId] = useState(1);
   const [randomMode, setRandomMode] = useState(false);
   const [randomStatus, setRandomStatus] = useState<'idle' | 'connecting' | 'queued' | 'matched' | 'disconnected'>('idle');
+  const randomStatusRef = useRef(randomStatus);
+  randomStatusRef.current = randomStatus;
   const [queuePosition, setQueuePosition] = useState(0);
   const [randomMessages, setRandomMessages] = useState<Message[]>([]);
   const [randomPeer, setRandomPeer] = useState<Person | null>(null);
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
+  const pendingTargetRef = useRef<number | null | undefined>(undefined);
+  const directoryHasLoadedRef = useRef(false);
   const typingTimerRef = useRef<number | null>(null);
   const [section, setSection] = useState<'people' | 'inbox'>('people');
   const [filter, setFilter] = useState<'All' | Gender>('All');
@@ -120,6 +129,56 @@ export function App() {
   const [reportSaving, setReportSaving] = useState(false);
 
   useEffect(() => {
+    if (!sessionUser) return;
+    let disposed = false;
+    let reconnectTimer = 0;
+    let heartbeatTimer = 0;
+    const connect = () => {
+      if (disposed) return;
+      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${scheme}//${window.location.host}/ws`);
+      socketRef.current = socket;
+      socket.onopen = () => {
+        if (socketRef.current !== socket) return;
+        setDirectoryError('');
+        if (pendingTargetRef.current !== undefined) {
+          const targetUserId = pendingTargetRef.current;
+          pendingTargetRef.current = undefined;
+          socket.send(JSON.stringify({ type: 'find_match', interests: [], ...(targetUserId ? { target_user_id: targetUserId } : {}) }));
+        }
+        heartbeatTimer = window.setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
+        }, 25000);
+      };
+      socket.onmessage = (frame) => handleMatchmakerMessage(frame, socket);
+      socket.onerror = () => {
+        if (socketRef.current === socket && randomStatusRef.current !== 'idle') {
+          setRandomStatus('disconnected');
+          setRandomMessages([{ id: Date.now(), text: 'The connection dropped. Reconnecting…', from: 'system', time: '' }]);
+        }
+      };
+      socket.onclose = () => {
+        if (socketRef.current === socket) socketRef.current = null;
+        window.clearInterval(heartbeatTimer);
+        if (disposed) return;
+        if (randomStatusRef.current !== 'idle') setRandomStatus('disconnected');
+        reconnectTimer = window.setTimeout(connect, 2500);
+      };
+    };
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(reconnectTimer);
+      window.clearInterval(heartbeatTimer);
+      if (socketRef.current) {
+        const socket = socketRef.current;
+        socketRef.current = null;
+        socket.close();
+      }
+    };
+  }, [sessionUser]);
+
+  useEffect(() => {
     let active = true;
     fetch('/api/v1/me', { credentials: 'same-origin' })
       .then(async (response) => {
@@ -144,7 +203,7 @@ export function App() {
     if (!sessionUser) { setPeople([]); return; }
     let active = true;
     const loadDirectory = async () => {
-      setPeopleLoading(true);
+      if (!directoryHasLoadedRef.current) setPeopleLoading(true);
       try {
         const endpoint = filterInbox ? '/api/v1/inbox' : `/api/v1/users${filter === 'All' ? '' : `?gender=${encodeURIComponent(filter)}`}`;
         const response = await fetch(endpoint, { credentials: 'same-origin' });
@@ -152,19 +211,19 @@ export function App() {
         const payload = await readApiJson<{ users?: ServerProfile[]; conversations?: ServerProfile[] }>(response);
         if (!active) return;
         const profiles = filterInbox ? payload.conversations ?? [] : payload.users ?? [];
-        setPeople(profiles.map(toPerson));
+        if (filterInbox) setPeople(profiles.map(toPerson));
+        else setOnlinePeople(profiles.map(toPerson));
         setDirectoryError('');
         if (filterInbox) setInboxCount(profiles.length);
         else setOnlineUserCount(profiles.length);
       } catch (error) {
         if (active) setDirectoryError(error instanceof Error ? error.message : 'Could not load people.');
       } finally {
-        if (active) setPeopleLoading(false);
+        if (active) { directoryHasLoadedRef.current = true; setPeopleLoading(false); }
       }
     };
     void loadDirectory();
-    const interval = window.setInterval(loadDirectory, 10000);
-    return () => { active = false; window.clearInterval(interval); };
+    return () => { active = false; };
   }, [directoryReload, filter, filterInbox, sessionUser]);
 
   useEffect(() => () => {
@@ -183,7 +242,8 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const selectedPerson = people.find((person) => person.id === activeId) ?? people[0] ?? {
+  const directoryPeople = filterInbox ? people : onlinePeople;
+  const selectedPerson = directoryPeople.find((person) => person.id === activeId) ?? directoryPeople[0] ?? {
     id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false, busy: false, waiting: false,
     color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
@@ -191,13 +251,12 @@ export function App() {
     ? { ...(randomPeer ?? { ...selectedPerson, id: -1, name: 'Stranger', age: 0 }), messages: randomMessages, online: randomStatus === 'matched' }
     : selectedPerson;
   const unreadTotal = inboxCount;
-  const visiblePeople = useMemo(() => people.filter((person) => {
+  const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
     return filterInbox || filter === 'All' || person.gender === filter;
-  }), [filter, filterInbox, people]);
+  }), [directoryPeople, filter, filterInbox]);
 
   function openConversation(person: Person) {
     if (person.busy && !filterInbox) { setNotice('That person is already in a chat.'); return; }
-    if (!person.waiting && !filterInbox) { setNotice('They’re online but haven’t chosen Chat yet.'); return; }
     setActiveId(person.id);
     if (filterInbox && randomPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
       setRandomMode(true);
@@ -229,6 +288,53 @@ export function App() {
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendMessage(); }
   }
 
+  function handleMatchmakerMessage(frame: MessageEvent, socket: WebSocket) {
+    if (socketRef.current !== socket) return;
+    try {
+      const data = JSON.parse(frame.data) as MatchmakerEvent;
+      if (data.type === 'presence') {
+        setOnlinePeople(data.users.map(toPerson));
+        setOnlineUserCount(data.online_count);
+        setDirectoryError('');
+      } else if (data.type === 'queued') {
+        setQueuePosition(data.position);
+        setRandomStatus('queued');
+        setRandomMessages([{ id: Date.now(), text: data.online_users <= 1 ? 'You’re first in line. Keep this window open while we wait for someone to join.' : `You’re #${data.position} in line. We’ll connect you as soon as someone is available.`, from: 'system', time: '' }]);
+      } else if (data.type === 'matched') {
+        const peer = toPerson(data.peer);
+        setRandomMode(true);
+        setMobileChatOpen(true);
+        setActiveId(peer.id);
+        setRandomStatus('matched');
+        setQueuePosition(0);
+        setStrangerTyping(false);
+        setRandomPeer(peer);
+        setRandomMessages([{ id: Date.now(), text: data.common_interests.length ? `You’re connected. You both like ${data.common_interests.join(', ')}.` : 'You’re connected. Say hello whenever you’re ready.', from: 'system', time: '' }]);
+      } else if (data.type === 'message') {
+        setStrangerTyping(false);
+        setRandomMessages((current) => [...current, { id: Date.now() + Math.random(), text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
+      } else if (data.type === 'typing') {
+        setStrangerTyping(data.is_typing);
+      } else if (data.type === 'stranger_left') {
+        setRandomStatus('disconnected');
+        setRandomPeer(null);
+        setStrangerTyping(false);
+        setRandomMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Find someone new when you’re ready.', from: 'system', time: '' }]);
+      } else if (data.type === 'session_ended') {
+        socket.close();
+        setSessionUser(null);
+        setProfileOpen(true);
+        setRandomStatus('disconnected');
+        setRandomMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
+      } else if (data.type === 'error') {
+        setRandomStatus('disconnected');
+        setRandomMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer online. Choose someone else or start a random chat.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
+      }
+    } catch {
+      setNotice('The chat server sent a message the app could not read.');
+    }
+  }
+
   function startRandomChat(targetUserId?: number) {
     if (!sessionUser) { setProfileOpen(true); return; }
     setRandomMode(true);
@@ -239,64 +345,18 @@ export function App() {
     setQueuePosition(0);
     setRandomMessages([{ id: Date.now(), text: 'Connecting to the matchmaker…', from: 'system', time: '' }]);
     setRandomStatus('connecting');
-    socketRef.current?.close();
-    const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${scheme}//${window.location.host}/ws`);
-    socketRef.current = socket;
-    socket.onopen = () => {
-      if (socketRef.current !== socket) return;
-      setRandomStatus('queued');
-      setRandomMessages([{ id: Date.now(), text: targetUserId ? 'Connecting you with that person…' : 'Connected. Looking for someone to talk with…', from: 'system', time: '' }]);
+    pendingTargetRef.current = targetUserId ?? null;
+    const socket = socketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      pendingTargetRef.current = undefined;
       socket.send(JSON.stringify({ type: 'find_match', interests: [], ...(targetUserId ? { target_user_id: targetUserId } : {}) }));
-    };
-    socket.onmessage = (frame) => {
-      if (socketRef.current !== socket) return;
-      try {
-        const data = JSON.parse(frame.data) as MatchmakerEvent;
-        if (data.type === 'queued') {
-          setQueuePosition(data.position);
-          setRandomStatus('queued');
-          setRandomMessages([{ id: Date.now(), text: data.online_users <= 1 ? 'You’re first in line. Keep this window open while we wait for someone to join.' : `You’re #${data.position} in line. We’ll connect you as soon as someone is available.`, from: 'system', time: '' }]);
-        } else if (data.type === 'matched') {
-          setRandomStatus('matched');
-          setQueuePosition(0);
-          setStrangerTyping(false);
-          setRandomPeer(toPerson(data.peer));
-          setRandomMessages([{ id: Date.now(), text: data.common_interests.length ? `You’re connected. You both like ${data.common_interests.join(', ')}.` : 'You’re connected. Say hello whenever you’re ready.', from: 'system', time: '' }]);
-        } else if (data.type === 'message') {
-          setStrangerTyping(false);
-          setRandomMessages((current) => [...current, { id: Date.now() + Math.random(), text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
-        } else if (data.type === 'typing') {
-          setStrangerTyping(data.is_typing);
-        } else if (data.type === 'stranger_left') {
-          setRandomStatus('disconnected');
-          setRandomPeer(null);
-          setStrangerTyping(false);
-          setRandomMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Find someone new when you’re ready.', from: 'system', time: '' }]);
-        } else if (data.type === 'session_ended') {
-          socket.close();
-          setSessionUser(null);
-          setProfileOpen(true);
-          setRandomStatus('disconnected');
-          setRandomMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
-        } else if (data.type === 'error') {
-          setRandomStatus('disconnected');
-          setRandomMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer waiting. Choose someone else or start a random chat.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
-        }
-      } catch {
-        setNotice('The chat server sent a message the app could not read.');
-      }
-    };
-    socket.onerror = () => {
-      if (socketRef.current !== socket) return;
+      if (targetUserId) setRandomMessages([{ id: Date.now(), text: 'Connecting you with that person…', from: 'system', time: '' }]);
+    } else if (socket?.readyState === WebSocket.CONNECTING) {
+      setRandomMessages([{ id: Date.now(), text: 'Connecting to the chat server…', from: 'system', time: '' }]);
+    } else {
       setRandomStatus('disconnected');
-      setRandomMessages([{ id: Date.now(), text: 'We couldn’t connect to the chat server. Please try again in a moment.', from: 'system', time: '' }]);
-    };
-    socket.onclose = () => {
-      if (socketRef.current !== socket) return;
-      socketRef.current = null;
-      setRandomStatus((current) => current === 'matched' || current === 'queued' || current === 'connecting' ? 'disconnected' : current);
-    };
+      setRandomMessages([{ id: Date.now(), text: 'Reconnecting to the chat server… Try again in a moment.', from: 'system', time: '' }]);
+    }
   }
 
   function skipRandomChat() {
@@ -421,7 +481,7 @@ export function App() {
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
-          <div className="conversation-person"><strong>{randomMode ? 'A stranger' : `${activePerson.name}, ${activePerson.age}`}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{randomMode ? randomStatus === 'matched' ? 'Connected' : randomStatus === 'queued' ? queuePosition ? `Waiting · #${queuePosition}` : 'Finding someone' : randomStatus === 'connecting' ? 'Connecting' : 'Disconnected' : activePerson.online ? 'Online now' : activePerson.lastSeen}{!randomMode && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{activePerson.countryCode}</span></>}</span></div>
+          <div className="conversation-person"><strong>{randomMode ? 'A stranger' : `${activePerson.name}, ${activePerson.age}`}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{randomMode ? randomStatus === 'matched' ? 'Connected' : randomStatus === 'queued' ? queuePosition ? `Waiting · #${queuePosition}` : 'Finding someone' : randomStatus === 'connecting' ? 'Connecting' : 'Disconnected' : activePerson.online ? 'Online now' : activePerson.lastSeen}{!randomMode && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{emojiFlags.countryCode(activePerson.countryCode)?.emoji ?? activePerson.countryCode}</span></>}</span></div>
           <div className="conversation-actions">{randomMode && <button className="safety-action next-action" onClick={skipRandomChat}><span>Next</span><span aria-hidden="true">↻</span></button>}{randomMode && randomStatus === 'matched' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}<button className="safety-action" disabled={!randomMode || randomStatus !== 'matched'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>{!randomMode && <button className="icon-button more-button" onClick={() => setNotice('Start a live chat to see conversation actions.')} aria-label="More conversation actions"><Icon name="more" /></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>{randomMode ? 'Live one-to-one chat. Keep personal details private.' : "You're chatting with someone new. Keep personal details private."}</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
