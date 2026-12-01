@@ -1,35 +1,68 @@
 :root {
-  /* Core Dark & White Surfaces */
-  --bg-void: #060608;
-  --bg-surface: #0e0f14;
-  --bg-elevated: #161821;
-  --bg-glass: rgba(14, 15, 20, 0.78);
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #f4f3f2;
+  --surface-raised: #ffffff;
+  --text: #201e1c;
+  --muted: #77716c;
+  --line: #e7e4e1;
+  --panel: #22201f;
+  --on-panel: #ffffff;
+  --row: #ffffff;
+  --on-row: #201e1c;
+  --action: #292624;
+  --on-action: #ffffff;
+  --accent: #8b6751;
+  --male: #4f6bff;
+  --female: #d9368f;
+  --online: #228753;
+  --danger: #ba3f45;
+  --avatar-rose: #f2d9d8;
+  --avatar-blue: #d8e5ed;
+  --avatar-lilac: #e7dff1;
+  --avatar-green: #dce9dc;
+  --avatar-amber: #f2e5cf;
+  --avatar-slate: #dfe4e8;
+  --shadow: 0 18px 50px rgba(43, 35, 29, .12);
+  --radius-s: 9px;
+  --radius-m: 16px;
+  --radius-l: 22px;
+  --radius-full: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --font: 'Figtree', 'Avenir Next', Avenir, system-ui, sans-serif;
+  --fast: 120ms;
+  --base: 200ms;
+}
 
-  --text-white: #ffffff;
-  --text-soft: #e2e8f0;
-  --text-muted: #94a3b8;
-  --surface-white: #ffffff;
-  --text-on-white: #060608;
-
-  /* Borders */
-  --border-subtle: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.24);
-
-  /* Electric Highlight Accents */
-  --accent-cyan: #22d3ee;
-  --accent-lime: #a3e635;
-  --accent-coral: #fb7185;
-  --accent-violet: #a78bfa;
-
-  /* Typography */
-  --font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
-  --font-body: 'Inter', system-ui, -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
-
-  /* Radii & Spacing */
-  --radius-sm: 8px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
-  --radius-pill: 9999px;
-  --container-max: 1200px;
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #171615;
+  --surface: #201e1c;
+  --surface-raised: #252321;
+  --text: #f4f0ec;
+  --muted: #aaa19a;
+  --line: #3b3733;
+  --panel: #211f1d;
+  --on-panel: #f4f0ec;
+  --row: #2b2826;
+  --on-row: #f4f0ec;
+  --action: #f2ede8;
+  --on-action: #201e1c;
+  --accent: #c7a58e;
+  --male: #9aaaff;
+  --female: #f18dc0;
+  --online: #66c391;
+  --danger: #f08b8e;
+  --avatar-rose: #664b4a;
+  --avatar-blue: #3f5969;
+  --avatar-lilac: #594c69;
+  --avatar-green: #415b45;
+  --avatar-amber: #675638;
+  --avatar-slate: #48545b;
+  --shadow: 0 18px 50px rgba(0, 0, 0, .32);
 }
