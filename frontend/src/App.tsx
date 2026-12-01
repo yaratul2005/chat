@@ -29,7 +29,6 @@ const initialPeople: Person[] = [
 ];
 
 const matchInterests = ['Music', 'Gaming', 'Tech', 'Books', 'Travel'];
-const countryMarks: Record<string, string> = { BD: 'BD', US: 'US', PT: 'PT', CA: 'CA', NG: 'NG', JP: 'JP' };
 type MatchmakerEvent =
   | { type: 'queued'; position: number; online_users: number }
   | { type: 'matched'; session_id: string; common_interests: string[] }
@@ -72,7 +71,7 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
   return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active}>
     <Avatar person={person} />
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.online ? 'Online' : person.lastSeen}</span><span className="dot-separator">·</span><span>{countryMarks[person.countryCode]}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
@@ -295,7 +294,7 @@ export function App() {
           <button className="random-start-button" onClick={startRandomChat}><Icon name="people" size={17} /><span>Start a random chat</span><span className="random-arrow">→</span></button>
           <div className="interest-picker"><span>Match by interest</span><div>{matchInterests.map((interest) => <button key={interest} className={selectedInterests.includes(interest) ? 'interest-selected' : ''} aria-pressed={selectedInterests.includes(interest)} onClick={() => setSelectedInterests((current) => current.includes(interest) ? current.filter((item) => item !== interest) : [...current, interest])}>{interest}</button>)}</div></div>
           <label className="search-box"><Icon name="search" size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search people" aria-label="Search people" />{query && <button onClick={() => setQuery('')} aria-label="Clear search"><Icon name="close" size={16} /></button>}<kbd>/</kbd></label>
-          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>All people <span>{people.length}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Conversations <span>{people.filter((person) => person.messages.length).length}</span></button></div>
+          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{people.length}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>

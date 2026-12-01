@@ -268,3 +268,55 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Template preview: monochrome chat list, white pill rows, and quiet chat canvas. */
+.workspace { width: min(100%, 1200px); }
+.directory { border-right-color: var(--directory-line); color: var(--on-panel); background: var(--panel); }
+.directory .eyebrow, .directory h1 { color: var(--on-panel); }
+.directory-header > p { color: var(--directory-muted); }
+.online-total { border-color: var(--directory-line); color: var(--directory-muted); background: transparent; }
+.online-total.server-offline i { border-color: var(--directory-muted); }
+.search-box { border-color: var(--directory-line); color: var(--directory-muted); background: var(--directory-surface); }
+.search-box input { color: var(--on-panel); }
+.search-box kbd { border-color: var(--directory-line); color: var(--directory-muted); background: var(--panel); }
+.search-box > button { color: var(--directory-muted); }
+.directory-tabs { gap: 8px; margin-top: 5px; border: 0; }
+.directory-tabs button { min-height: 40px; flex: 1; justify-content: center; padding: 0 12px; border: 1px solid var(--directory-line); border-radius: var(--radius-full); color: var(--directory-muted); font-size: 12px; }
+.directory-tabs button span { color: inherit; background: transparent; }
+.directory-tabs button.tab-active { color: var(--person-text); border-color: var(--person-bg); background: var(--person-bg); }
+.directory-tabs button.tab-active::after { display: none; }
+.directory-tabs button.tab-active span { color: var(--muted); }
+.filter-row { gap: 7px; padding-top: 13px; padding-bottom: 12px; }
+.filter-row button { min-height: 40px; padding: 0 14px; color: var(--directory-muted); }
+.filter-row button:hover { color: var(--on-panel); }
+.filter-row button.filter-active { border-color: var(--on-panel); color: var(--panel); background: var(--on-panel); }
+.people-list { display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
+.person-row { min-height: 60px; gap: 10px; padding: 7px 12px; border: 1px solid transparent; border-radius: var(--radius-full); color: var(--person-text); background: var(--person-bg); }
+.person-row:hover { background: color-mix(in srgb, var(--person-bg) 90%, var(--muted)); }
+.person-row.selected { border-color: var(--accent); background: var(--person-bg); }
+.person-row.selected::before { display: none; }
+.person-line strong { color: var(--person-text); }
+.person-subline { color: var(--muted); }
+.person-country { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gender-mark { font-size: 12px; font-weight: 700; }
+.gender-male { color: var(--male); }
+.gender-female { color: var(--female); }
+.avatar { color: var(--avatar-text); background: var(--avatar-fill); border-color: transparent; }
+.avatar-rose, .avatar-blue, .avatar-lilac, .avatar-green, .avatar-amber, .avatar-slate { background: var(--avatar-fill); }
+.presence { border-color: var(--person-bg); background: var(--offline); }
+.presence.online { background: var(--online); }
+.directory .random-start-button { min-height: 44px; border-color: var(--on-panel); border-radius: var(--radius-full); color: var(--panel); background: var(--on-panel); }
+.directory .interest-picker { color: var(--directory-muted); }
+.directory .interest-picker button { min-height: 30px; border-color: var(--directory-line); color: var(--directory-muted); }
+.directory .interest-picker button:hover, .directory .interest-picker button.interest-selected { border-color: var(--on-panel); color: var(--on-panel); background: var(--directory-surface); }
+.directory-footer { border-top-color: var(--directory-line); color: var(--directory-muted); }
+.directory-footer button { color: var(--on-panel); }
+.safety-action { min-height: 44px; border-radius: var(--radius-full); }
+.composer-tool, .send-button, .icon-button { min-width: 44px; min-height: 44px; }
+.person-age, .person-subline { color: var(--muted); }
+
+@media (max-width: 760px) {
+  .filter-row { padding-right: 12px; padding-left: 12px; }
+  .directory .interest-picker { flex-wrap: wrap; }
+  .safety-action { min-height: 40px; }
+}
