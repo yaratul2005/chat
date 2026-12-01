@@ -56,6 +56,7 @@ struct StoredSession {
     profile: Profile,
     ip_hash: String,
     expires_at: Instant,
+    last_seen: Instant,
 }
 
 #[derive(Clone, Serialize)]
@@ -67,6 +68,7 @@ struct Profile {
     country: String,
     online: bool,
     busy: bool,
+    waiting: bool,
 }
 
 struct ClientEntry {
@@ -345,8 +347,8 @@ async fn create_session(
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
     let country = request_country(&headers, &state);
-    let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false };
-    guard.sessions.insert(token_hash, StoredSession { profile: profile.clone(), ip_hash: request_ip, expires_at: now + Duration::from_secs(86_400) });
+    let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
+    guard.sessions.insert(token_hash, StoredSession { profile: profile.clone(), ip_hash: request_ip, expires_at: now + Duration::from_secs(86_400), last_seen: now });
     drop(guard);
 
     let secure = if state.secure_cookie { "; Secure" } else { "" };
@@ -422,12 +424,15 @@ async fn list_users(
     let guard = state.inner.lock().await;
     let mut user_ids = HashSet::new();
     let mut users = Vec::new();
-    for (client_id, client) in &guard.clients {
-        if client.user_id == current.id || !user_ids.insert(client.user_id) { continue; }
-        if guard.blocks.contains(&(current.id, client.user_id)) || guard.blocks.contains(&(client.user_id, current.id)) { continue; }
-        let Some(mut profile) = profile_for_user(&guard, client.user_id) else { continue };
+    let now = Instant::now();
+    for session in guard.sessions.values() {
+        let user_id = session.profile.id;
+        if user_id == current.id || session.expires_at <= now || now.duration_since(session.last_seen) > Duration::from_secs(30) || !user_ids.insert(user_id) { continue; }
+        if guard.blocks.contains(&(current.id, user_id)) || guard.blocks.contains(&(user_id, current.id)) { continue; }
+        let mut profile = session.profile.clone();
         if query.gender.as_deref().is_some_and(|gender| !profile.gender.eq_ignore_ascii_case(gender)) { continue; }
-        profile.busy = guard.pairs.contains_key(client_id);
+        profile.busy = guard.clients.iter().any(|(client_id, client)| client.user_id == user_id && guard.pairs.contains_key(client_id));
+        profile.waiting = guard.waiting.iter().any(|client_id| guard.clients.get(client_id).is_some_and(|client| client.user_id == user_id));
         users.push(profile);
     }
     let online_count = users.len();
@@ -774,13 +779,19 @@ async fn cleanup_client(client_id: ClientId, state: &AppState) {
 
 async fn authenticated_profile(headers: &HeaderMap, state: &AppState) -> Result<Profile, ApiError> {
     let token_hash = token_hash_from_headers(headers).ok_or_else(ApiError::unauthorized)?;
-    let guard = state.inner.lock().await;
-    let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
-    if session.expires_at <= Instant::now() { return Err(ApiError::unauthorized()); }
-    if guard.restricted_users.contains(&session.profile.id) {
+    let mut guard = state.inner.lock().await;
+    let profile = guard.sessions.get(&token_hash).map(|session| {
+        (session.profile.clone(), session.expires_at)
+    }).ok_or_else(ApiError::unauthorized)?;
+    if profile.1 <= Instant::now() { return Err(ApiError::unauthorized()); }
+    let user_id = profile.0.id;
+    if guard.restricted_users.contains(&user_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
     }
-    Ok(session.profile.clone())
+    if let Some(session) = guard.sessions.get_mut(&token_hash) {
+        session.last_seen = Instant::now();
+    }
+    Ok(profile.0)
 }
 
 fn token_hash_from_headers(headers: &HeaderMap) -> Option<String> {
