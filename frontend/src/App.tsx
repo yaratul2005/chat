@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 
 type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean };
