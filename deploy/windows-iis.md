@@ -28,6 +28,9 @@ Start MongoDB before the Rust backend. Stop the existing backend process, pull t
 
 ```powershell
 cd C:\website
+if ((Test-Path .\backend\Cargo.lock) -and -not (git ls-files --error-unmatch backend/Cargo.lock 2>$null)) {
+    Move-Item .\backend\Cargo.lock .\backend\Cargo.lock.local-backup
+}
 git pull --ff-only origin main
 cd .\frontend
 npm ci
