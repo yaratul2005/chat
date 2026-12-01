@@ -310,6 +310,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .filter-row button.filter-active { border-color: var(--on-panel); color: var(--panel); background: var(--on-panel); }
 .people-list { display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
 .person-row { min-height: 60px; gap: 10px; padding: 7px 12px; border: 1px solid transparent; border-radius: var(--radius-full); color: var(--person-text); background: var(--person-bg); }
+.person-row:disabled { opacity: .72; cursor: default; }
 .person-row:hover { background: color-mix(in srgb, var(--person-bg) 90%, var(--muted)); }
 .person-row.selected { border-color: var(--accent); background: var(--person-bg); }
 .person-row.selected::before { display: none; }

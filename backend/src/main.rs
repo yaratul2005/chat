@@ -8,7 +8,7 @@ use axum::{
         HeaderMap, StatusCode,
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use getrandom::fill as random_fill;
@@ -19,10 +19,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, sync::{mpsc, Mutex}};
@@ -35,8 +32,6 @@ type Tx = mpsc::Sender<ServerEvent>;
 #[derive(Clone)]
 struct AppState {
     next_client_id: Arc<AtomicU64>,
-    next_user_id: Arc<AtomicU64>,
-    next_report_id: Arc<AtomicU64>,
     inner: Arc<Mutex<MatchmakerState>>,
     allowed_origins: Arc<HashSet<String>>,
     secure_cookie: bool,
@@ -52,12 +47,14 @@ struct MatchmakerState {
     sessions: HashMap<String, StoredSession>,
     blocks: HashSet<(UserId, UserId)>,
     restricted_users: HashSet<UserId>,
+    restricted_ips: HashMap<String, u64>,
     rate_windows: HashMap<String, VecDeque<Instant>>,
 }
 
 #[derive(Clone)]
 struct StoredSession {
     profile: Profile,
+    ip_hash: String,
     expires_at: Instant,
 }
 
@@ -69,6 +66,7 @@ struct Profile {
     gender: String,
     country: String,
     online: bool,
+    busy: bool,
 }
 
 struct ClientEntry {
@@ -148,16 +146,23 @@ struct ReportRequest {
     note: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ReportRecord {
     report_id: u64,
     reporter_id: UserId,
+    #[serde(default)]
+    reporter_username: String,
     target_id: UserId,
+    #[serde(default)]
+    target_username: String,
+    #[serde(default)]
+    target_ip_hash: Option<String>,
     reason: String,
     note: Option<String>,
     created_at: u64,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -197,12 +202,12 @@ impl IntoResponse for ApiError {
 }
 
 impl AppState {
-    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool) -> Self {
+    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>) -> Self {
+        let mut matchmaker = MatchmakerState::default();
+        matchmaker.restricted_ips = restricted_ips;
         Self {
             next_client_id: Arc::new(AtomicU64::new(1)),
-            next_user_id: Arc::new(AtomicU64::new(1)),
-            next_report_id: Arc::new(AtomicU64::new(1)),
-            inner: Arc::new(Mutex::new(MatchmakerState::default())),
+            inner: Arc::new(Mutex::new(matchmaker)),
             allowed_origins: Arc::new(allowed_origins),
             secure_cookie: public_origin.starts_with("https://"),
             trust_proxy_headers,
@@ -234,7 +239,17 @@ async fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("moderation-reports.jsonl"));
     let trust_proxy_headers = std::env::var("TRUST_CLOUDFLARE_HEADERS").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, trust_proxy_headers);
+    if !trust_proxy_headers && !cfg!(debug_assertions) {
+        eprintln!("warning: TRUST_CLOUDFLARE_HEADERS is disabled; rate limits use the direct peer address. Behind IIS/ARR this may be shared by all visitors.");
+    }
+    let restricted_ips = match load_restricted_ips(&reports_path).await {
+        Ok(restricted_ips) => restricted_ips,
+        Err(error) => {
+            eprintln!("failed to load moderation restrictions: {error}");
+            std::process::exit(1);
+        }
+    };
+    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, trust_proxy_headers, restricted_ips);
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_file));
@@ -255,7 +270,11 @@ async fn main() {
         .with_state(state);
 
     let port: u16 = std::env::var("PORT").ok().and_then(|value| value.parse().ok()).unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bind_ip = std::env::var("BIND_ADDR")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(bind_ip, port);
     println!("strangerchat.help Rust engine listening on http://{addr}");
     println!("Public origin: {public_origin}");
 
@@ -297,12 +316,9 @@ async fn create_session(
         _ => return Err(ApiError::bad_request("invalid_gender", "Choose Male or Female.")),
     };
 
-    let request_ip = request_ip_hash(address.ip().to_string(), &headers, &state);
-    let user_id = state.next_user_id.fetch_add(1, Ordering::Relaxed);
-    let username = match input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => validate_username(value)?,
-        None => format!("user{:08}", user_id % 100_000_000),
-    };
+    let request_ip = request_ip_hash(address.ip().to_string(), &headers, &state)
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "proxy_identity_unavailable", "The trusted proxy did not provide a client IP."))?;
+    let requested_username = input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(validate_username).transpose()?;
     let mut token_bytes = [0u8; 32];
     random_fill(&mut token_bytes).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "session_error", "Could not create a secure session."))?;
     let token = encode_hex(&token_bytes);
@@ -315,11 +331,22 @@ async fn create_session(
     }
     let now = Instant::now();
     guard.sessions.retain(|_, session| session.expires_at > now);
+    let now_unix = unix_now();
+    guard.restricted_ips.retain(|_, expires_at| *expires_at > now_unix);
+    if guard.restricted_ips.contains_key(&request_ip) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This network is temporarily restricted while a safety report is reviewed."));
+    }
+    let user_id = loop {
+        let id = random_user_id().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "session_error", "Could not create a secure session."))?;
+        if !guard.sessions.values().any(|session| session.profile.id == id) { break id; }
+    };
+    let username = requested_username.unwrap_or_else(|| format!("user{:08}", user_id % 100_000_000));
     if guard.sessions.values().any(|session| session.profile.username.eq_ignore_ascii_case(&username)) {
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
-    let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country: "ZZ".to_string(), online: true };
-    guard.sessions.insert(token_hash, StoredSession { profile: profile.clone(), expires_at: now + Duration::from_secs(86_400) });
+    let country = request_country(&headers, &state);
+    let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false };
+    guard.sessions.insert(token_hash, StoredSession { profile: profile.clone(), ip_hash: request_ip, expires_at: now + Duration::from_secs(86_400) });
     drop(guard);
 
     let secure = if state.secure_cookie { "; Secure" } else { "" };
@@ -367,14 +394,19 @@ async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Resul
     let mut guard = state.inner.lock().await;
     let session = guard.sessions.remove(&token_hash).ok_or_else(ApiError::unauthorized)?;
     let user_id = session.profile.id;
+    if guard.restricted_users.contains(&user_id) {
+        guard.sessions.insert(token_hash, session);
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
+    }
     let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == user_id).then_some(*id)).collect::<Vec<_>>();
     for client_id in client_ids {
         guard.waiting.retain(|waiting_id| *waiting_id != client_id);
         if let Some(peer_id) = guard.pairs.remove(&client_id) {
             guard.pairs.remove(&peer_id);
-            if let Some(peer) = guard.clients.get(&peer_id) { let _ = peer.tx.try_send(ServerEvent::StrangerLeft); }
+            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
         }
-        if let Some(client) = guard.clients.remove(&client_id) { let _ = client.tx.try_send(ServerEvent::SessionEnded); }
+        send_event(&mut guard, client_id, ServerEvent::SessionEnded);
+        guard.clients.remove(&client_id);
     }
     let secure = if state.secure_cookie { "; Secure" } else { "" };
     let cookie = format!("sc_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
@@ -390,12 +422,12 @@ async fn list_users(
     let guard = state.inner.lock().await;
     let mut user_ids = HashSet::new();
     let mut users = Vec::new();
-    for client_id in &guard.waiting {
-        let Some(client) = guard.clients.get(client_id) else { continue };
+    for (client_id, client) in &guard.clients {
         if client.user_id == current.id || !user_ids.insert(client.user_id) { continue; }
         if guard.blocks.contains(&(current.id, client.user_id)) || guard.blocks.contains(&(client.user_id, current.id)) { continue; }
-        let Some(profile) = profile_for_user(&guard, client.user_id) else { continue };
+        let Some(mut profile) = profile_for_user(&guard, client.user_id) else { continue };
         if query.gender.as_deref().is_some_and(|gender| !profile.gender.eq_ignore_ascii_case(gender)) { continue; }
+        profile.busy = guard.pairs.contains_key(client_id);
         users.push(profile);
     }
     let online_count = users.len();
@@ -432,7 +464,7 @@ async fn create_report(
     }
     let note = input.note.map(|value| value.trim().chars().take(1000).collect::<String>()).filter(|value| !value.is_empty());
 
-    let target_id = {
+    let (target_id, target_username, target_ip_hash) = {
         let mut guard = state.inner.lock().await;
         if !consume_rate_limit(&mut guard, &format!("report:{}", reporter.id), 5, Duration::from_secs(3600)) {
             return Err(ApiError::rate_limited());
@@ -444,13 +476,18 @@ async fn create_report(
                 if let Some(peer) = guard.clients.get(peer_id) { target = Some(peer.user_id); break; }
             }
         }
-        target
-            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_active_chat", "Reports are available during an active chat."))?
+        let target_id = target.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_active_chat", "Reports are available during an active chat."))?;
+        let target_session = guard.sessions.values().find(|session| session.profile.id == target_id)
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "user_not_found", "That user is no longer available."))?;
+        (target_id, target_session.profile.username.clone(), target_session.ip_hash.clone())
     };
     let record = ReportRecord {
-        report_id: state.next_report_id.fetch_add(1, Ordering::Relaxed),
+        report_id: random_u64().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "report_error", "The report could not be saved."))?,
         reporter_id: reporter.id,
+        reporter_username: reporter.username.clone(),
         target_id,
+        target_username,
+        target_ip_hash: Some(target_ip_hash.clone()),
         reason: reason.to_string(),
         note,
         created_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0),
@@ -463,11 +500,13 @@ async fn create_report(
     if reason.eq_ignore_ascii_case("Looks under 18") {
         let mut guard = state.inner.lock().await;
         guard.restricted_users.insert(target_id);
+        guard.restricted_ips.insert(target_ip_hash, unix_now().saturating_add(24 * 60 * 60));
         let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == target_id).then_some(*id)).collect::<Vec<_>>();
         for client_id in client_ids {
             guard.waiting.retain(|waiting| *waiting != client_id);
-            if let Some(peer_id) = guard.pairs.remove(&client_id) { guard.pairs.remove(&peer_id); if let Some(peer) = guard.clients.get(&peer_id) { let _ = peer.tx.try_send(ServerEvent::StrangerLeft); } }
-            if let Some(client) = guard.clients.remove(&client_id) { let _ = client.tx.try_send(ServerEvent::SessionEnded); }
+            if let Some(peer_id) = guard.pairs.remove(&client_id) { guard.pairs.remove(&peer_id); send_event(&mut guard, peer_id, ServerEvent::StrangerLeft); }
+            send_event(&mut guard, client_id, ServerEvent::SessionEnded);
+            guard.clients.remove(&client_id);
         }
     }
     Ok(Json(json!({ "received": true })))
@@ -510,8 +549,8 @@ async fn update_block(state: AppState, headers: HeaderMap, target_id: UserId, bl
         for (client_id, peer_id) in pair_ids {
             guard.pairs.remove(&client_id);
             guard.pairs.remove(&peer_id);
-            if let Some(peer) = guard.clients.get(&peer_id) { let _ = peer.tx.try_send(ServerEvent::StrangerLeft); }
-            if let Some(client) = guard.clients.get(&client_id) { let _ = client.tx.try_send(ServerEvent::StrangerLeft); }
+            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
+            send_event(&mut guard, client_id, ServerEvent::StrangerLeft);
         }
     }
     Ok(())
@@ -525,13 +564,16 @@ async fn ws_handler(
 ) -> Response {
     if !origin_allowed(&headers, &state) { return ApiError::forbidden().into_response(); }
     let Some(session_hash) = token_hash_from_headers(&headers) else { return ApiError::unauthorized().into_response() };
+    let Some(request_ip) = request_ip_hash(address.ip().to_string(), &headers, &state) else {
+        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "proxy_identity_unavailable", "The trusted proxy did not provide a client IP.").into_response();
+    };
     let user_id = {
         let mut guard = state.inner.lock().await;
         let Some(session) = guard.sessions.get(&session_hash) else { return ApiError::unauthorized().into_response() };
         if session.expires_at <= Instant::now() { return ApiError::unauthorized().into_response(); }
         let user_id = session.profile.id;
         if guard.restricted_users.contains(&user_id) { return ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed.").into_response(); }
-        if !consume_rate_limit(&mut guard, &format!("ws:{user_id}:{}", address.ip()), 10, Duration::from_secs(60)) {
+        if !consume_rate_limit(&mut guard, &format!("ws:{user_id}:{request_ip}"), 10, Duration::from_secs(60)) {
             return ApiError::rate_limited().into_response();
         }
         if guard.clients.values().any(|client| client.user_id == user_id) {
@@ -556,19 +598,30 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
     };
     if !valid_session { let _ = socket.send(Message::Close(None)).await; return; }
 
+    let mut last_activity = Instant::now();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
     loop {
         tokio::select! {
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(raw))) => {
-                    if raw.len() > 8 * 1024 { break; }
-                    if let Ok(event) = serde_json::from_str::<ClientEvent>(&raw) {
-                        handle_client_event(client_id, event, &state).await;
+            _ = heartbeat.tick() => {
+                if last_activity.elapsed() > Duration::from_secs(60) { break; }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+            incoming = socket.recv() => {
+                last_activity = Instant::now();
+                match incoming {
+                    Some(Ok(Message::Text(raw))) => {
+                        if raw.len() > 8 * 1024 { break; }
+                        if let Ok(event) = serde_json::from_str::<ClientEvent>(&raw) {
+                            handle_client_event(client_id, event, &state).await;
+                        }
                     }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
                 }
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => break,
-                _ => {}
-            },
+            }
             outgoing = rx.recv() => match outgoing {
                 Some(event) => {
                     if let Ok(json) = serde_json::to_string(&event) {
@@ -586,10 +639,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
 async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &AppState) {
     match event {
         ClientEvent::FindMatch { interests, target_user_id } => {
+            if !allow_client_event(client_id, "find", 5, Duration::from_secs(60), state).await { return; }
             unpair_client(client_id, state, true).await;
             enqueue_or_match(client_id, sanitize_interests(interests), target_user_id, state).await;
         }
         ClientEvent::Skip => {
+            if !allow_client_event(client_id, "skip", 3, Duration::from_secs(30), state).await { return; }
             let interests = {
                 let guard = state.inner.lock().await;
                 guard.clients.get(&client_id).map(|client| client.interests.clone()).unwrap_or_default()
@@ -609,19 +664,43 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             let Some(peer_id) = guard.pairs.get(&client_id).copied() else { return };
             let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
             if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
-            if let Some(peer) = guard.clients.get(&peer_id) {
-                let _ = peer.tx.try_send(ServerEvent::Message { from: "stranger", text: trimmed.to_string(), ts: unix_now() });
-            }
+            send_event(&mut guard, peer_id, ServerEvent::Message { from: "stranger", text: trimmed.to_string(), ts: unix_now() });
         }
         ClientEvent::Typing { is_typing } => {
-            let guard = state.inner.lock().await;
+            if !allow_client_event(client_id, "typing", 80, Duration::from_secs(10), state).await { return; }
+            let mut guard = state.inner.lock().await;
             if let Some(peer_id) = guard.pairs.get(&client_id).copied() {
-                if let Some(peer) = guard.clients.get(&peer_id) { let _ = peer.tx.try_send(ServerEvent::Typing { is_typing }); }
+                send_event(&mut guard, peer_id, ServerEvent::Typing { is_typing });
             }
         }
         ClientEvent::Ping => {
-            let guard = state.inner.lock().await;
-            if let Some(client) = guard.clients.get(&client_id) { let _ = client.tx.try_send(ServerEvent::Pong); }
+            if !allow_client_event(client_id, "ping", 10, Duration::from_secs(30), state).await { return; }
+            let mut guard = state.inner.lock().await;
+            send_event(&mut guard, client_id, ServerEvent::Pong);
+        }
+    }
+}
+
+async fn allow_client_event(client_id: ClientId, event: &str, limit: usize, window: Duration, state: &AppState) -> bool {
+    let mut guard = state.inner.lock().await;
+    let Some(user_id) = guard.clients.get(&client_id).map(|client| client.user_id) else { return false };
+    let allowed = consume_rate_limit(&mut guard, &format!("event:{user_id}:{event}"), limit, window);
+    if !allowed { send_event(&mut guard, client_id, ServerEvent::Error { code: "rate_limited".to_string() }); }
+    allowed
+}
+
+fn send_event(state: &mut MatchmakerState, client_id: ClientId, event: ServerEvent) {
+    let failed = state.clients.get(&client_id).is_some_and(|client| client.tx.try_send(event).is_err());
+    if !failed { return; }
+
+    state.waiting.retain(|waiting_id| *waiting_id != client_id);
+    state.clients.remove(&client_id);
+    if let Some(peer_id) = state.pairs.remove(&client_id) {
+        state.pairs.remove(&peer_id);
+        let peer_failed = state.clients.get(&peer_id).is_some_and(|peer| peer.tx.try_send(ServerEvent::StrangerLeft).is_err());
+        if peer_failed {
+            state.waiting.retain(|waiting_id| *waiting_id != peer_id);
+            state.clients.remove(&peer_id);
         }
     }
 }
@@ -659,23 +738,21 @@ async fn enqueue_or_match(client_id: ClientId, interests: Vec<String>, target_us
             let peer_interests = guard.clients.get(&peer_id).map(|peer| peer.interests.clone()).unwrap_or_default();
             let common = interests.iter().filter(|interest| peer_interests.iter().any(|tag| tag.eq_ignore_ascii_case(interest))).cloned().collect::<Vec<_>>();
             let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
-            if let Some(client) = guard.clients.get(&client_id) {
-                let _ = client.tx.try_send(ServerEvent::Matched { session_id: session_id.clone(), common_interests: common.clone(), peer: peer_profile });
-            }
-            if let Some(peer) = guard.clients.get(&peer_id) {
-                let _ = peer.tx.try_send(ServerEvent::Matched { session_id, common_interests: common, peer: client_profile });
+            send_event(&mut guard, client_id, ServerEvent::Matched { session_id: session_id.clone(), common_interests: common.clone(), peer: peer_profile });
+            if guard.pairs.contains_key(&peer_id) {
+                send_event(&mut guard, peer_id, ServerEvent::Matched { session_id, common_interests: common, peer: client_profile });
             }
             return;
         }
     }
-    if let Some(target_user_id) = target_user_id {
-        if let Some(client) = guard.clients.get(&client_id) { let _ = client.tx.try_send(ServerEvent::Error { code: format!("user_unavailable:{target_user_id}") }); }
+    if target_user_id.is_some() {
+        send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
         return;
     }
     guard.waiting.push_back(client_id);
     let position = guard.waiting.len();
     let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>().len();
-    if let Some(client) = guard.clients.get(&client_id) { let _ = client.tx.try_send(ServerEvent::Queued { position, online_users }); }
+    send_event(&mut guard, client_id, ServerEvent::Queued { position, online_users });
 }
 
 async fn unpair_client(client_id: ClientId, state: &AppState, notify_peer: bool) {
@@ -684,7 +761,7 @@ async fn unpair_client(client_id: ClientId, state: &AppState, notify_peer: bool)
     if let Some(peer_id) = guard.pairs.remove(&client_id) {
         guard.pairs.remove(&peer_id);
         if notify_peer {
-            if let Some(peer) = guard.clients.get(&peer_id) { let _ = peer.tx.try_send(ServerEvent::StrangerLeft); }
+            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
         }
     }
 }
@@ -717,11 +794,54 @@ fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn request_ip_hash(remote: String, headers: &HeaderMap, state: &AppState) -> String {
-    let ip = if state.trust_proxy_headers {
-        headers.get("cf-connecting-ip").and_then(|value| value.to_str().ok()).filter(|value| value.parse::<std::net::IpAddr>().is_ok()).unwrap_or(&remote)
-    } else { &remote };
-    hash_token(ip)
+fn random_u64() -> Result<u64, getrandom::Error> {
+    let mut bytes = [0u8; 8];
+    random_fill(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn random_user_id() -> Result<u64, getrandom::Error> {
+    Ok(random_u64()? & ((1u64 << 53) - 1))
+}
+
+fn request_ip_hash(remote: String, headers: &HeaderMap, state: &AppState) -> Option<String> {
+    let ip: &str = if state.trust_proxy_headers {
+        headers.get("cf-connecting-ip").and_then(|value| value.to_str().ok())
+            .filter(|value| value.parse::<std::net::IpAddr>().is_ok())?
+    } else {
+        remote.as_str()
+    };
+    Some(hash_token(ip))
+}
+
+fn request_country(headers: &HeaderMap, state: &AppState) -> String {
+    if !state.trust_proxy_headers { return "ZZ".to_string(); }
+    headers.get("cf-ipcountry").and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase).unwrap_or_else(|| "ZZ".to_string())
+}
+
+async fn load_restricted_ips(reports_path: &PathBuf) -> Result<HashMap<String, u64>, std::io::Error> {
+    let contents = match tokio::fs::read_to_string(reports_path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let now = unix_now();
+    let mut restricted = HashMap::new();
+    for line in contents.lines() {
+        let Ok(report) = serde_json::from_str::<ReportRecord>(line) else {
+            eprintln!("warning: ignoring an unreadable moderation report while loading temporary restrictions");
+            continue;
+        };
+        if report.reason.eq_ignore_ascii_case("Looks under 18") {
+            if let Some(ip_hash) = report.target_ip_hash.filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                let expires_at = report.created_at.saturating_add(24 * 60 * 60);
+                if expires_at > now { restricted.insert(ip_hash, expires_at); }
+            }
+        }
+    }
+    Ok(restricted)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -778,7 +898,10 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_rate_limit, validate_username, MatchmakerState};
+    use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, MatchmakerState};
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     #[test]
@@ -795,5 +918,26 @@ mod tests {
         assert!(consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
         assert!(consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
         assert!(!consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn cloudflare_client_ip_is_used_only_when_proxy_headers_are_trusted() {
+        let headers = HeaderMap::from_iter([("cf-connecting-ip", HeaderValue::from_static("203.0.113.10"))]);
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
+        let trusted_ip = super::hash_token("203.0.113.10");
+        let untrusted_ip = super::hash_token("127.0.0.1");
+        assert_eq!(request_ip_hash("127.0.0.1".to_string(), &headers, &trusted), Some(trusted_ip));
+        assert_eq!(request_ip_hash("127.0.0.1".to_string(), &headers, &untrusted), Some(untrusted_ip));
+        assert_eq!(request_ip_hash("127.0.0.1".to_string(), &HeaderMap::new(), &trusted), None);
+    }
+
+    #[test]
+    fn cloudflare_country_is_validated_and_requires_trust() {
+        let headers = HeaderMap::from_iter([("cf-ipcountry", HeaderValue::from_static("bd"))]);
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
+        assert_eq!(request_country(&headers, &trusted), "BD");
+        assert_eq!(request_country(&headers, &untrusted), "ZZ");
     }
 }

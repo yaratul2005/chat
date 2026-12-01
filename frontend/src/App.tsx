@@ -4,14 +4,18 @@ type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean };
 type Person = {
   id: number; name: string; age: number; gender: Gender; country: string; countryCode: string;
-  online: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
+  online: boolean; busy: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
-type ServerProfile = { id: number; username: string; age: number; gender: Gender; country: string; online: boolean };
+type ServerProfile = { id: number; username: string; age: number; gender: Gender; country: string; online: boolean; busy: boolean };
 
 async function readApiJson<T>(response: Response): Promise<T> {
-  if (!response.headers.get('content-type')?.includes('application/json')) {
-    throw new Error('The server returned the website instead of its API. Update and rebuild the Windows backend from the latest main branch, then restart it.');
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.includes('application/json')) {
+    if (contentType.includes('text/html')) {
+      throw new Error('The server returned a webpage instead of its API. Check the IIS API proxy rule and rebuild the Windows backend from the latest main branch.');
+    }
+    throw new Error(`The server returned an unexpected response (HTTP ${response.status}). Please try again.`);
   }
   return await response.json() as T;
 }
@@ -20,7 +24,7 @@ function toPerson(profile: ServerProfile): Person {
   return {
     id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
     country: profile.country === 'ZZ' ? 'Unknown' : profile.country, countryCode: profile.country,
-    online: profile.online, color: 'slate', interests: [], lastSeen: 'Online', unread: 0, messages: [],
+    online: profile.online, busy: profile.busy, color: 'slate', interests: [], lastSeen: 'Online', unread: 0, messages: [],
   };
 }
 
@@ -65,10 +69,10 @@ function Avatar({ person, small = false }: { person: Pick<Person, 'name' | 'colo
 
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
   const latest = person.messages.at(-1);
-  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active}>
+  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active} disabled={person.busy && !showPreview}>
     <Avatar person={person} />
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.online ? 'Online' : person.lastSeen}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online && !person.busy ? 'presence-label is-online' : 'presence-label'}>{person.busy ? 'In a chat' : person.online ? 'Waiting' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
@@ -180,7 +184,7 @@ export function App() {
   }, [notice]);
 
   const selectedPerson = people.find((person) => person.id === activeId) ?? people[0] ?? {
-    id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false,
+    id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false, busy: false,
     color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
   const activePerson: Person = randomMode
@@ -192,6 +196,7 @@ export function App() {
   }), [filter, filterInbox, people]);
 
   function openConversation(person: Person) {
+    if (person.busy && !filterInbox) { setNotice('That person is already in a chat.'); return; }
     setActiveId(person.id);
     if (filterInbox && randomPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
       setRandomMode(true);
@@ -275,7 +280,7 @@ export function App() {
           setRandomMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
         } else if (data.type === 'error') {
           setRandomStatus('disconnected');
-          setRandomMessages([{ id: Date.now(), text: data.code.startsWith('user_unavailable') ? 'That person is no longer waiting. Choose someone else or start a random chat.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
+          setRandomMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer waiting. Choose someone else or start a random chat.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
         }
       } catch {
         setNotice('The chat server sent a message the app could not read.');
@@ -406,7 +411,7 @@ export function App() {
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>
-          {peopleLoading ? <div className="empty-list" role="status"><span className="empty-icon"><Icon name="people" /></span><strong>Loading {filterInbox ? 'conversations' : 'people'}…</strong></div> : directoryError ? <div className="empty-list" role="alert"><span className="empty-icon"><Icon name="close" /></span><strong>Couldn’t load {filterInbox ? 'inbox' : 'people'}</strong><p>{directoryError}</p><button onClick={() => { setDirectoryError(''); setDirectoryReload((value) => value + 1); }}>Retry</button></div> : visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name={filterInbox ? 'chat' : 'people'} /></span><strong>{filterInbox ? 'No active conversations' : 'No one is waiting yet'}</strong><p>{filterInbox ? 'Your current live chats will appear here.' : 'Choose Chat to join the waiting list.'}</p></div>}
+          {peopleLoading ? <div className="empty-list" role="status"><span className="empty-icon"><Icon name="people" /></span><strong>Loading {filterInbox ? 'conversations' : 'people'}…</strong></div> : directoryError ? <div className="empty-list" role="alert"><span className="empty-icon"><Icon name="close" /></span><strong>Couldn’t load {filterInbox ? 'inbox' : 'people'}</strong><p>{directoryError}</p><button onClick={() => { setDirectoryError(''); setDirectoryReload((value) => value + 1); }}>Retry</button></div> : visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name={filterInbox ? 'chat' : 'people'} /></span><strong>{filterInbox ? 'No active conversations' : 'No one is online yet'}</strong><p>{filterInbox ? 'Your current live chats will appear here.' : 'Tap Chat to join and appear in the online list.'}</p></div>}
         </div>
         <footer className="directory-footer"><span><Icon name="shield" size={15} /> Your safety comes first</span><button onClick={() => setNotice('You are chatting anonymously. Be kind and look out for each other.')}>Safety tips</button></footer>
       </section>

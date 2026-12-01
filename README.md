@@ -35,7 +35,7 @@ The service binds to `127.0.0.1:8080` on the host. Put the included Caddy config
 
 ## Production Readiness
 
-The frontend production build is available, but this app is **not ready for an unrestricted public launch**. Current sessions, blocks, presence, and chat pairs live in process memory and disappear on restart; the JSONL reports are durable but there is no moderation review tool or staffed response process. Self-declared age is not age assurance, and there is no bot challenge. Do not enable image sharing until uploads are validated, sanitized, and scanned. A real launch also needs persistent session/moderation storage, an operational abuse-review process, and age-assurance/legal review for the places served.
+The frontend production build is available, but this app is **not ready for an unrestricted public launch**. Sessions, blocks, presence, and active chats live in process memory and disappear on restart. JSONL reports include usernames and SHA-256 network identifiers; treat the file as sensitive and restrict access. Under-18 reports impose a 24-hour network restriction restored from the report log. There is still no moderation review tool or staffed response process. Self-declared age is not age assurance, and there is no bot challenge. Do not enable image sharing until uploads are validated, sanitized, and scanned. A real launch also needs persistent session/chat storage, an operational abuse-review process, and age-assurance/legal review for the places served.
 
 Release binaries require `PUBLIC_ORIGIN`, for example `https://strangerchat.help`. Set `ALLOWED_ORIGINS` for any additional browser origins. Store `REPORTS_PATH` on persistent, access-controlled storage and restrict access to report contents.
 
@@ -53,3 +53,7 @@ npm run dev
 cd backend
 cargo run --release
 ```
+
+## Windows VM and IIS
+
+For the Windows VM deployment, follow [deploy/windows-iis.md](deploy/windows-iis.md). Keep the Rust process on loopback behind IIS/ARR, and only trust Cloudflare IP headers after restricting direct origin access.
