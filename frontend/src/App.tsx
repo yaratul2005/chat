@@ -289,12 +289,14 @@ export function App() {
 
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
-        <header className="directory-header">
+        <div className="directory-tools">
           <div className="directory-heading"><div><span className="eyebrow">A little less alone</span><h1>{section === 'people' ? 'People' : 'Inbox'}<span className={`online-total${onlineCount === null ? ' server-offline' : ''}`}><i />{onlineCount === null ? 'Server offline' : `${onlineCount} connected`}</span></h1></div><div className="mobile-header-actions"><button className="icon-button mobile-theme" onClick={() => setDark((value) => !value)} aria-label="Toggle theme"><Icon name={dark ? 'sun' : 'moon'} /></button><button className="profile-avatar mobile-profile" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button></div></div>
           <p>{section === 'people' ? 'Sample profiles to explore, plus a live random chat.' : 'Preview conversations. Live chat is one-to-one and anonymous.'}</p>
           <button className="random-start-button" onClick={startRandomChat}><Icon name="people" size={17} /><span>Start a random chat</span><span className="random-arrow">→</span></button>
           <div className="interest-picker"><span>Match by interest</span><div>{matchInterests.map((interest) => <button key={interest} className={selectedInterests.includes(interest) ? 'interest-selected' : ''} aria-pressed={selectedInterests.includes(interest)} onClick={() => setSelectedInterests((current) => current.includes(interest) ? current.filter((item) => item !== interest) : [...current, interest])}>{interest}</button>)}</div></div>
           <label className="search-box"><Icon name="search" size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search people" aria-label="Search people" />{query && <button onClick={() => setQuery('')} aria-label="Clear search"><Icon name="close" size={16} /></button>}<kbd>/</kbd></label>
+        </div>
+        <header className="directory-header">
           <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{people.length}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>

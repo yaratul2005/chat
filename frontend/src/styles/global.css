@@ -35,7 +35,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .footer-links a:hover, .footer-links button:hover { color: var(--text); }
 
 .directory { min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--surface-raised); }
-.directory-header { padding: 34px 24px 0; }
+.directory-header { padding: 0 24px; }
+.directory-tools { padding: 34px 24px 0; }
 .directory-heading { display: flex; align-items: center; justify-content: space-between; }
 .mobile-header-actions { display: none; }
 .eyebrow { display: block; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .12em; line-height: 1.4; text-transform: uppercase; }
@@ -43,7 +44,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .online-total { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: 0; }
 .online-total i, .presence-mini.is-online { width: 6px; height: 6px; border-radius: 50%; background: var(--online); }
 .online-total.server-offline i { border: 1px solid var(--muted); background: transparent; }
-.directory-header > p { margin: 7px 0 21px; color: var(--muted); font-size: 12px; }
+.directory-tools > p { margin: 7px 0 21px; color: var(--muted); font-size: 12px; }
 .random-start-button { width: 100%; min-height: 42px; display: flex; align-items: center; gap: 9px; margin: -8px 0 15px; padding: 0 12px; border: 1px solid var(--action); border-radius: 10px; color: var(--on-action); background: var(--action); font-size: 11px; font-weight: 650; text-align: left; cursor: pointer; transition: opacity var(--fast), transform var(--fast); }
 .mobile-random { display: none; }
 .random-start-button:hover { opacity: .9; transform: translateY(-1px); }
@@ -204,6 +205,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .rail-button { width: 48px; }
   .workspace { grid-template-columns: minmax(290px, 38%) minmax(0, 1fr); }
   .directory-header { padding-right: 16px; padding-left: 16px; }
+  .directory-tools { padding-right: 16px; padding-left: 16px; }
   .filter-row { padding-right: 12px; padding-left: 12px; }
   .people-list { padding-right: 7px; padding-left: 7px; }
   .conversation-header { padding-right: 16px; padding-left: 16px; }
@@ -216,7 +218,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory-hidden, .conversation { display: none; }
   .conversation.conversation-mobile-open { display: flex; }
   .back-button { display: grid; }
-  .directory-header { padding-top: 28px; }
+  .directory-tools { padding-top: 28px; }
   .people-list { padding-right: 18px; padding-left: 18px; }
   .person-row { min-height: 74px; }
   .chat-body { padding-right: 28px; padding-left: 28px; }
@@ -236,12 +238,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory, .conversation { position: absolute; inset: 0; height: 100%; }
   .directory { border-right: 0; }
   .directory-hidden { display: none; }
-  .directory-header { padding: 22px 19px 0; }
-  .directory-header > p { margin-bottom: 14px; }
+  .directory-header { padding: 0 19px; }
+  .directory-tools { padding: 22px 19px 0; }
+  .directory-tools > p { margin-bottom: 14px; }
   .random-start-button, .interest-picker { display: none; }
   .directory-heading { align-items: flex-end; }
   .directory h1 { font-size: 24px; }
-  .directory-header > p { margin-bottom: 15px; }
+  .directory-tools > p { margin-bottom: 15px; }
   .mobile-header-actions { display: flex; align-items: center; gap: 5px; }
   .mobile-theme { width: 44px; height: 44px; display: grid; color: var(--on-panel); }
   .mobile-theme:hover { background: var(--directory-surface); }
@@ -298,7 +301,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .workspace { width: min(100%, 1200px); }
 .directory { border-right-color: var(--directory-line); color: var(--on-panel); background: var(--panel); }
 .directory .eyebrow, .directory h1 { color: var(--on-panel); }
-.directory-header > p { color: var(--directory-muted); }
+.directory-tools > p { color: var(--directory-muted); }
 .online-total { border-color: var(--directory-line); color: var(--directory-muted); background: transparent; }
 .online-total.server-offline i { border-color: var(--directory-muted); }
 .search-box { border-color: var(--directory-line); color: var(--directory-muted); background: var(--directory-surface); }
