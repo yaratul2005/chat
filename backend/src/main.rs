@@ -977,7 +977,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, MatchmakerState};
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn cloudflare_client_ip_is_used_only_when_proxy_headers_are_trusted() {
-        let headers = HeaderMap::from_iter([("cf-connecting-ip", HeaderValue::from_static("203.0.113.10"))]);
+        let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-connecting-ip"), HeaderValue::from_static("203.0.113.10"))]);
         let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
         let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
         let trusted_ip = super::hash_token("203.0.113.10");
@@ -1012,7 +1012,7 @@ mod tests {
 
     #[test]
     fn cloudflare_country_is_validated_and_requires_trust() {
-        let headers = HeaderMap::from_iter([("cf-ipcountry", HeaderValue::from_static("bd"))]);
+        let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-ipcountry"), HeaderValue::from_static("bd"))]);
         let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
         let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
         assert_eq!(request_country(&headers, &trusted), "BD");
