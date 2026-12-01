@@ -7,11 +7,15 @@ Type=simple
 User=www-data
 WorkingDirectory=/var/www/strangerchat/backend
 ExecStart=/var/www/strangerchat/backend/target/release/strangerchat-backend
+StateDirectory=strangerchat
 Restart=always
 RestartSec=3
 Environment=RUST_LOG=info
 Environment=PORT=8080
 Environment=STATIC_DIR=/var/www/strangerchat/frontend/dist
+Environment=PUBLIC_ORIGIN=https://strangerchat.help
+Environment=ALLOWED_ORIGINS=https://www.strangerchat.help
+Environment=REPORTS_PATH=/var/lib/strangerchat/moderation-reports.jsonl
 
 [Install]
 WantedBy=multi-user.target

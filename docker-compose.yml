@@ -4,7 +4,14 @@ services:
     container_name: strangerchat
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - PORT=8080
       - STATIC_DIR=/app/dist
+      - PUBLIC_ORIGIN=https://strangerchat.help
+      - REPORTS_PATH=/data/moderation-reports.jsonl
+    volumes:
+      - strangerchat-data:/data
+
+volumes:
+  strangerchat-data:

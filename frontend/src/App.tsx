@@ -7,33 +7,24 @@ type Person = {
   online: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
+type ServerProfile = { id: number; username: string; age: number; gender: Gender; country: string; online: boolean };
 
-const initialPeople: Person[] = [
-  { id: 1, name: 'Maya', age: 24, gender: 'Female', country: 'Bangladesh', countryCode: 'BD', online: true, color: 'rose', interests: ['Music', 'Art', 'Late-night chats'], lastSeen: 'Active now', unread: 2, messages: [
-    { id: 11, text: 'Hey! How is your evening going?', from: 'them', time: '9:14 PM' },
-    { id: 12, text: 'Pretty good, just winding down. You?', from: 'me', time: '9:15 PM', read: true },
-    { id: 13, text: 'Same here. I just found a new playlist I love 🎧', from: 'them', time: '9:17 PM' },
-  ] },
-  { id: 2, name: 'Noah', age: 27, gender: 'Male', country: 'United States', countryCode: 'US', online: true, color: 'blue', interests: ['Film', 'Coffee', 'Travel'], lastSeen: 'Active now', unread: 0, messages: [
-    { id: 21, text: 'Have you seen anything good lately?', from: 'them', time: '8:42 PM' },
-    { id: 22, text: 'I watched a great documentary last night.', from: 'me', time: '8:46 PM', read: true },
-  ] },
-  { id: 3, name: 'Sofia', age: 22, gender: 'Female', country: 'Portugal', countryCode: 'PT', online: true, color: 'lilac', interests: ['Photography', 'Books'], lastSeen: 'Active now', unread: 0, messages: [
-    { id: 31, text: 'I love this little corner of the internet.', from: 'them', time: '8:30 PM' },
-  ] },
-  { id: 4, name: 'Ethan', age: 25, gender: 'Male', country: 'Canada', countryCode: 'CA', online: false, color: 'green', interests: ['Gaming', 'Music'], lastSeen: '12 min ago', unread: 0, messages: [
-    { id: 41, text: 'That sounds like a plan!', from: 'them', time: 'Yesterday' },
-  ] },
-  { id: 5, name: 'Amara', age: 23, gender: 'Female', country: 'Nigeria', countryCode: 'NG', online: true, color: 'amber', interests: ['Cooking', 'Design'], lastSeen: 'Active now', unread: 0, messages: [] },
-  { id: 6, name: 'Leo', age: 29, gender: 'Male', country: 'Japan', countryCode: 'JP', online: false, color: 'slate', interests: ['Running', 'Travel'], lastSeen: '1 hr ago', unread: 0, messages: [] },
-];
+function toPerson(profile: ServerProfile): Person {
+  return {
+    id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
+    country: profile.country === 'ZZ' ? 'Unknown' : profile.country, countryCode: profile.country,
+    online: profile.online, color: 'slate', interests: [], lastSeen: 'Online', unread: 0, messages: [],
+  };
+}
 
 type MatchmakerEvent =
   | { type: 'queued'; position: number; online_users: number }
-  | { type: 'matched'; session_id: string; common_interests: string[] }
+  | { type: 'matched'; session_id: string; common_interests: string[]; peer: ServerProfile }
   | { type: 'message'; from: 'stranger'; text: string; ts: number }
   | { type: 'typing'; is_typing: boolean }
   | { type: 'stranger_left' }
+  | { type: 'session_ended' }
+  | { type: 'error'; code: string }
   | { type: 'pong' };
 
 function formatTimestamp(timestamp?: number) {
@@ -78,12 +69,13 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
 }
 
 export function App() {
-  const [people, setPeople] = useState(initialPeople);
+  const [people, setPeople] = useState<Person[]>([]);
   const [activeId, setActiveId] = useState(1);
   const [randomMode, setRandomMode] = useState(false);
   const [randomStatus, setRandomStatus] = useState<'idle' | 'connecting' | 'queued' | 'matched' | 'disconnected'>('idle');
   const [queuePosition, setQueuePosition] = useState(0);
   const [randomMessages, setRandomMessages] = useState<Message[]>([]);
+  const [randomPeer, setRandomPeer] = useState<Person | null>(null);
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const typingTimerRef = useRef<number | null>(null);
@@ -94,7 +86,11 @@ export function App() {
   const [dark, setDark] = useState(() => localStorage.getItem('strangerchat-theme') === 'dark' || (!localStorage.getItem('strangerchat-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches));
   const [reportOpen, setReportOpen] = useState(false);
   const [reported, setReported] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(() => !localStorage.getItem('strangerchat-profile'));
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(true);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const [sessionUser, setSessionUser] = useState<ServerProfile | null>(null);
   const [profileName, setProfileName] = useState(() => localStorage.getItem('strangerchat-profile') ?? '');
   const [profileAge, setProfileAge] = useState(() => localStorage.getItem('strangerchat-profile-age') ?? '');
   const [profileGender, setProfileGender] = useState<Gender | ''>(() => {
@@ -103,6 +99,62 @@ export function App() {
   });
   const [notice, setNotice] = useState('');
   const [filterInbox, setFilterInbox] = useState(false);
+  const [peopleLoading, setPeopleLoading] = useState(false);
+  const [directoryError, setDirectoryError] = useState('');
+  const [directoryReload, setDirectoryReload] = useState(0);
+  const [onlineUserCount, setOnlineUserCount] = useState(0);
+  const [inboxCount, setInboxCount] = useState(0);
+  const [reportNote, setReportNote] = useState('');
+  const [reportError, setReportError] = useState('');
+  const [reportSaving, setReportSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/me', { credentials: 'same-origin' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('No active session');
+        return await response.json() as ServerProfile;
+      })
+      .then((profile) => {
+        if (!active) return;
+        setSessionUser(profile);
+        setProfileName(profile.username);
+        setProfileAge(String(profile.age));
+        setProfileGender(profile.gender);
+        localStorage.setItem('strangerchat-profile', profile.username);
+        setProfileOpen(false);
+      })
+      .catch(() => { if (active) setProfileOpen(true); })
+      .finally(() => { if (active) setProfileLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!sessionUser) { setPeople([]); return; }
+    let active = true;
+    const loadDirectory = async () => {
+      setPeopleLoading(true);
+      try {
+        const endpoint = filterInbox ? '/api/v1/inbox' : `/api/v1/users${filter === 'All' ? '' : `?gender=${encodeURIComponent(filter)}`}`;
+        const response = await fetch(endpoint, { credentials: 'same-origin' });
+        if (!response.ok) throw new Error('Could not load people. Try again.');
+        const payload = await response.json() as { users?: ServerProfile[]; conversations?: ServerProfile[] };
+        if (!active) return;
+        const profiles = filterInbox ? payload.conversations ?? [] : payload.users ?? [];
+        setPeople(profiles.map(toPerson));
+        setDirectoryError('');
+        if (filterInbox) setInboxCount(profiles.length);
+        else setOnlineUserCount(profiles.length);
+      } catch (error) {
+        if (active) setDirectoryError(error instanceof Error ? error.message : 'Could not load people.');
+      } finally {
+        if (active) setPeopleLoading(false);
+      }
+    };
+    void loadDirectory();
+    const interval = window.setInterval(loadDirectory, 10000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [directoryReload, filter, filterInbox, sessionUser]);
 
   useEffect(() => () => {
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
@@ -120,25 +172,27 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const selectedPerson = people.find((person) => person.id === activeId) ?? people[0] ?? initialPeople[0];
-  const activePerson: Person = randomMode ? {
-    id: -1, name: 'Stranger', age: 0, gender: 'Female', country: 'Somewhere', countryCode: '—',
-    online: randomStatus === 'matched', color: 'slate', interests: [], lastSeen: '', unread: 0, messages: randomMessages,
-  } : selectedPerson;
-  const unreadTotal = people.reduce((sum, person) => sum + person.unread, 0);
+  const selectedPerson = people.find((person) => person.id === activeId) ?? people[0] ?? {
+    id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false,
+    color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
+  };
+  const activePerson: Person = randomMode
+    ? { ...(randomPeer ?? { ...selectedPerson, id: -1, name: 'Stranger', age: 0 }), messages: randomMessages, online: randomStatus === 'matched' }
+    : selectedPerson;
+  const unreadTotal = inboxCount;
   const visiblePeople = useMemo(() => people.filter((person) => {
-    const matchesGender = filter === 'All' || person.gender === filter;
-    const matchesInbox = !filterInbox || person.messages.length > 0;
-    return matchesGender && matchesInbox;
+    return filterInbox || filter === 'All' || person.gender === filter;
   }), [filter, filterInbox, people]);
 
   function openConversation(person: Person) {
-    setRandomMode(false);
-    socketRef.current?.close();
-    socketRef.current = null;
     setActiveId(person.id);
-    setMobileChatOpen(true);
-    setPeople((current) => current.map((entry) => entry.id === person.id ? { ...entry, unread: 0 } : entry));
+    if (filterInbox && randomPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
+      setRandomMode(true);
+      setRandomStatus('matched');
+      setMobileChatOpen(true);
+      return;
+    }
+    startRandomChat(person.id);
   }
 
   function sendMessage(event?: FormEvent) {
@@ -155,19 +209,20 @@ export function App() {
       setStrangerTyping(false);
       return;
     }
-    setPeople((current) => current.map((person) => person.id === activeId ? { ...person, messages: [...person.messages, { id: Date.now(), text, from: 'me', time: new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' }).format(new Date()), read: false }] } : person));
-    setDraft('');
+    return;
   }
 
   function handleComposerKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendMessage(); }
   }
 
-  function startRandomChat() {
+  function startRandomChat(targetUserId?: number) {
+    if (!sessionUser) { setProfileOpen(true); return; }
     setRandomMode(true);
     setMobileChatOpen(true);
     setDraft('');
     setStrangerTyping(false);
+    setRandomPeer(null);
     setQueuePosition(0);
     setRandomMessages([{ id: Date.now(), text: 'Connecting to the matchmaker…', from: 'system', time: '' }]);
     setRandomStatus('connecting');
@@ -178,8 +233,8 @@ export function App() {
     socket.onopen = () => {
       if (socketRef.current !== socket) return;
       setRandomStatus('queued');
-      setRandomMessages([{ id: Date.now(), text: 'Connected. Looking for someone to talk with…', from: 'system', time: '' }]);
-      socket.send(JSON.stringify({ type: 'find_match', interests: [] }));
+      setRandomMessages([{ id: Date.now(), text: targetUserId ? 'Connecting you with that person…' : 'Connected. Looking for someone to talk with…', from: 'system', time: '' }]);
+      socket.send(JSON.stringify({ type: 'find_match', interests: [], ...(targetUserId ? { target_user_id: targetUserId } : {}) }));
     };
     socket.onmessage = (frame) => {
       if (socketRef.current !== socket) return;
@@ -193,6 +248,7 @@ export function App() {
           setRandomStatus('matched');
           setQueuePosition(0);
           setStrangerTyping(false);
+          setRandomPeer(toPerson(data.peer));
           setRandomMessages([{ id: Date.now(), text: data.common_interests.length ? `You’re connected. You both like ${data.common_interests.join(', ')}.` : 'You’re connected. Say hello whenever you’re ready.', from: 'system', time: '' }]);
         } else if (data.type === 'message') {
           setStrangerTyping(false);
@@ -201,8 +257,18 @@ export function App() {
           setStrangerTyping(data.is_typing);
         } else if (data.type === 'stranger_left') {
           setRandomStatus('disconnected');
+          setRandomPeer(null);
           setStrangerTyping(false);
           setRandomMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Find someone new when you’re ready.', from: 'system', time: '' }]);
+        } else if (data.type === 'session_ended') {
+          socket.close();
+          setSessionUser(null);
+          setProfileOpen(true);
+          setRandomStatus('disconnected');
+          setRandomMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
+        } else if (data.type === 'error') {
+          setRandomStatus('disconnected');
+          setRandomMessages([{ id: Date.now(), text: data.code.startsWith('user_unavailable') ? 'That person is no longer waiting. Choose someone else or start a random chat.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
         }
       } catch {
         setNotice('The chat server sent a message the app could not read.');
@@ -246,22 +312,74 @@ export function App() {
 
   function startProfile(event: FormEvent) {
     event.preventDefault();
-    const name = profileName.trim();
-    if (!name) return;
-    localStorage.setItem('strangerchat-profile', name);
-    localStorage.setItem('strangerchat-profile-age', profileAge);
-    localStorage.setItem('strangerchat-profile-gender', profileGender);
-    setProfileName(name);
-    setProfileOpen(false);
-    setNotice(`Welcome, ${name}`);
+    setProfileError('');
+    setProfileSaving(true);
+    const endpoint = sessionUser ? '/api/v1/me' : '/api/v1/sessions';
+    fetch(endpoint, {
+      method: sessionUser ? 'PUT' : 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true }),
+    }).then(async (response) => {
+      const result = await response.json() as { user?: ServerProfile; error?: { message?: string } };
+      if (!response.ok || !result.user) throw new Error(result.error?.message ?? 'Could not save your profile.');
+      setSessionUser(result.user);
+      setProfileName(result.user.username);
+      setProfileAge(String(result.user.age));
+      setProfileGender(result.user.gender);
+      localStorage.setItem('strangerchat-profile', result.user.username);
+      localStorage.setItem('strangerchat-profile-age', String(result.user.age));
+      localStorage.setItem('strangerchat-profile-gender', result.user.gender);
+      setProfileOpen(false);
+      setNotice(`Welcome, ${result.user.username}`);
+    }).catch((error) => {
+      setProfileError(error instanceof Error ? error.message : 'Could not save your profile.');
+    }).finally(() => setProfileSaving(false));
   }
 
-  return <div className="app-shell">
+  async function submitReport(event: FormEvent) {
+    event.preventDefault();
+    setReportError('');
+    setReportSaving(true);
+    try {
+      const response = await fetch('/api/v1/reports', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: new FormData(event.currentTarget as HTMLFormElement).get('reason'), note: reportNote }),
+      });
+      const result = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(result.error?.message ?? 'The report could not be saved.');
+      setReported(true);
+    } catch (error) {
+      setReportError(error instanceof Error ? error.message : 'The report could not be saved.');
+    } finally {
+      setReportSaving(false);
+    }
+  }
+
+  async function blockActivePerson() {
+    if (!randomPeer) return;
+    try {
+      const response = await fetch(`/api/v1/blocks/${randomPeer.id}`, { method: 'PUT', credentials: 'same-origin' });
+      if (!response.ok) throw new Error('Could not block this person. Try again.');
+      setReportOpen(false);
+      socketRef.current?.close();
+      socketRef.current = null;
+      setRandomStatus('disconnected');
+      setRandomPeer(null);
+      setRandomMode(false);
+      setMobileChatOpen(false);
+      setNotice(`${randomPeer.name} was blocked for this session.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not block this person.');
+    }
+  }
+
+  return <div className="app-shell" aria-busy={profileLoading}>
     <aside className="rail" aria-label="Main navigation">
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
         <button className={`rail-button${section === 'people' ? ' rail-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); }} aria-label="Discover people" aria-current={section === 'people' ? 'page' : undefined}><Icon name="people" /><span>Discover</span></button>
-        <button className="rail-button mobile-random" onClick={startRandomChat} aria-label="Start a random chat"><Icon name="chat" /><span>Chat</span></button>
+      <button className="rail-button mobile-random" onClick={() => startRandomChat()} aria-label="Start a random chat"><Icon name="chat" /><span>Chat</span></button>
         <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); }} aria-label="Open inbox" aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className="rail-badge" />}</button>
       </nav>
       <div className="rail-bottom">
@@ -277,11 +395,11 @@ export function App() {
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
         <header className="directory-header">
-          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{people.length}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
+          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{onlineUserCount}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>
-          {visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name="search" /></span><strong>No one found</strong><p>Try another filter.</p><button onClick={() => { setFilter('All'); setFilterInbox(false); setSection('people'); }}>Clear filters</button></div>}
+          {peopleLoading ? <div className="empty-list" role="status"><span className="empty-icon"><Icon name="people" /></span><strong>Loading {filterInbox ? 'conversations' : 'people'}…</strong></div> : directoryError ? <div className="empty-list" role="alert"><span className="empty-icon"><Icon name="close" /></span><strong>Couldn’t load {filterInbox ? 'inbox' : 'people'}</strong><p>{directoryError}</p><button onClick={() => { setDirectoryError(''); setDirectoryReload((value) => value + 1); }}>Retry</button></div> : visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name={filterInbox ? 'chat' : 'people'} /></span><strong>{filterInbox ? 'No active conversations' : 'No one is waiting yet'}</strong><p>{filterInbox ? 'Your current live chats will appear here.' : 'Choose Chat to join the waiting list.'}</p></div>}
         </div>
         <footer className="directory-footer"><span><Icon name="shield" size={15} /> Your safety comes first</span><button onClick={() => setNotice('You are chatting anonymously. Be kind and look out for each other.')}>Safety tips</button></footer>
       </section>
@@ -291,7 +409,7 @@ export function App() {
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
           <div className="conversation-person"><strong>{randomMode ? 'A stranger' : `${activePerson.name}, ${activePerson.age}`}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{randomMode ? randomStatus === 'matched' ? 'Connected' : randomStatus === 'queued' ? queuePosition ? `Waiting · #${queuePosition}` : 'Finding someone' : randomStatus === 'connecting' ? 'Connecting' : 'Disconnected' : activePerson.online ? 'Online now' : activePerson.lastSeen}{!randomMode && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{activePerson.countryCode}</span></>}</span></div>
-          <div className="conversation-actions">{randomMode && <button className="safety-action next-action" onClick={skipRandomChat}><span>Next</span><span aria-hidden="true">↻</span></button>}<button className="safety-action" onClick={() => { if (randomMode) { setNotice('Reporting is not connected to the current server yet.'); return; } setReported(false); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>{!randomMode && <button className="icon-button more-button" onClick={() => setNotice('More chat settings are coming soon.')} aria-label="More conversation actions"><Icon name="more" /></button>}</div>
+          <div className="conversation-actions">{randomMode && <button className="safety-action next-action" onClick={skipRandomChat}><span>Next</span><span aria-hidden="true">↻</span></button>}{randomMode && randomStatus === 'matched' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}<button className="safety-action" disabled={!randomMode || randomStatus !== 'matched'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>{!randomMode && <button className="icon-button more-button" onClick={() => setNotice('Start a live chat to see conversation actions.')} aria-label="More conversation actions"><Icon name="more" /></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>{randomMode ? 'Live one-to-one chat. Keep personal details private.' : "You're chatting with someone new. Keep personal details private."}</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
         <div className="chat-body" aria-live="polite">
@@ -302,11 +420,11 @@ export function App() {
             <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && <span className={message.read ? 'message-read' : ''} aria-label={message.read ? 'Read' : 'Sent'}><Icon name="check" size={13} /></span>}</span></div>
           </div>)}
           {strangerTyping && <div className="typing-indicator"><Avatar person={activePerson} small /><span><i /><i /><i /></span><em>Stranger is typing</em></div>}
-          {!randomMode && activePerson.messages.length === 0 && <div className="conversation-empty"><span className="empty-icon"><Icon name="chat" /></span><strong>Say hello to {activePerson.name}</strong><p>A simple hello can be the start of a good conversation.</p></div>}
+          {!randomMode && <div className="conversation-empty"><span className="empty-icon"><Icon name="chat" /></span><strong>Choose someone who is waiting</strong><p>Or select Chat to join the random match queue.</p></div>}
         </div>
         <div className="composer-wrap">
           <div className="composer-suggestions"><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
-          <form className="composer" onSubmit={sendMessage}><button type="button" className="composer-tool" aria-label="Add an image" onClick={() => setNotice('Image sharing will be available when secure uploads are connected.')}><Icon name="image" /></button><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={randomMode && randomStatus !== 'matched' ? 'Waiting for a match…' : 'Write a message…'} aria-label="Write a message" maxLength={2000} disabled={randomMode && randomStatus !== 'matched'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || (randomMode && randomStatus !== 'matched')} aria-label="Send message"><Icon name="send" size={18} /></button></form>
+          <form className="composer" onSubmit={sendMessage}><button type="button" className="composer-tool" aria-label="Add an image" disabled onClick={() => setNotice('Image sharing is not available yet.')}><Icon name="image" /></button><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={randomMode && randomStatus !== 'matched' ? 'Waiting for a match…' : 'Write a message…'} aria-label="Write a message" maxLength={2000} disabled={!randomMode || randomStatus !== 'matched'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={!randomMode || randomStatus !== 'matched'}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || !randomMode || randomStatus !== 'matched'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
           <p className="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
         </div>
       </section>
@@ -318,9 +436,9 @@ export function App() {
       <div className="footer-links"><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Safety</button><a href="https://github.com/yaratul2005/chat" target="_blank" rel="noreferrer">GitHub ↗</a></div>
     </footer>
 
-    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (localStorage.getItem('strangerchat-profile')) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">Good conversations<br />start with hello.</h2><p>Choose a name and we'll find a friendly face to start with. You can stay anonymous.</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">What should we call you?</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="Your first name or nickname" required /><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label><button className="primary-button" type="submit">Start chatting <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> No account needed. Be kind, stay safe.</div></section></div>}
+    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">Good conversations<br />start with hello.</h2><p>Choose a name and we'll find a friendly face to start with. You can stay anonymous.</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" /><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Session data stays on this server for 24 hours.</div></section></div>}
 
-    {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Preview only</span><h2 id="report-title">Report not sent</h2><p>This server does not accept reports yet. You can hide this sample profile from your local preview.</p><div className="report-actions"><button className="secondary-button" onClick={() => { const hiddenName = activePerson.name; const nextPerson = people.find((person) => person.id !== activeId); setPeople((current) => current.filter((person) => person.id !== activeId)); if (nextPerson) setActiveId(nextPerson.id); setReportOpen(false); setMobileChatOpen(false); setNotice(`${hiddenName} was hidden from this preview.`); }}>Hide profile</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={(event) => { event.preventDefault(); setReported(true); }}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><button className="primary-button report-submit" type="submit">Continue</button></form></>}</section></div>}
+    {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Thanks for helping keep chat safe</span><h2 id="report-title">Report received</h2><p>Your report has been saved for moderation review. Reports that someone may be under 18 immediately restrict that account pending review.</p><div className="report-actions"><button className="secondary-button" onClick={blockActivePerson}>Block {activePerson.name}</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={submitReport}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><label className="field-label" htmlFor="report-note">Additional details (optional)</label><textarea className="text-field report-note" id="report-note" value={reportNote} onChange={(event) => setReportNote(event.target.value)} maxLength={1000} rows={3} placeholder="Share relevant context" />{reportError && <p className="field-error" role="alert">{reportError}</p>}<button className="primary-button report-submit" type="submit" disabled={reportSaving}>{reportSaving ? 'Sending…' : 'Send report'}</button></form></>}</section></div>}
 
     {notice && <div className="toast" role="status"><Icon name="shield" size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss notification"><Icon name="close" size={15} /></button></div>}
   </div>;

@@ -17,7 +17,7 @@ chat/
 └── deploy/              # Caddyfile, systemd unit, and Azure VM bootstrap script
 ```
 
-## One-Command Production Deploy (Docker)
+## Single-Instance Deployment (Docker)
 
 ```bash
 git clone https://github.com/yaratul2005/chat.git
@@ -27,10 +27,17 @@ docker compose up -d --build
 
 The single container serves:
 - `/` — Built `frontend/dist` SPA
-- `/ws` — Live Rust WebSocket stranger matchmaker
-- `/health` — Health & online user count JSON
+- `/api/v1/*` — Session, directory, report, and block endpoints
+- `/ws` — Authenticated Rust WebSocket matchmaker
+- `/healthz` — Health & online user count JSON
 
-Point your reverse proxy (Caddy/Nginx/Cloudflare Tunnel) to `127.0.0.1:8080`.
+The service binds to `127.0.0.1:8080` on the host. Put the included Caddy config in front of it for HTTPS and WebSocket proxying. The compose file stores moderation reports in a named volume.
+
+## Production Readiness
+
+The frontend production build is available, but this app is **not ready for an unrestricted public launch**. Current sessions, blocks, presence, and chat pairs live in process memory and disappear on restart; the JSONL reports are durable but there is no moderation review tool or staffed response process. Self-declared age is not age assurance, and there is no bot challenge. Do not enable image sharing until uploads are validated, sanitized, and scanned. A real launch also needs persistent session/moderation storage, an operational abuse-review process, and age-assurance/legal review for the places served.
+
+Release binaries require `PUBLIC_ORIGIN`, for example `https://strangerchat.help`. Set `ALLOWED_ORIGINS` for any additional browser origins. Store `REPORTS_PATH` on persistent, access-controlled storage and restrict access to report contents.
 
 ## Local Development
 

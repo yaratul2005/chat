@@ -1,19 +1,17 @@
-strangerchat.help, www.strangerchat.help {
+www.strangerchat.help {
+	redir https://strangerchat.help{uri} permanent
+}
+
+strangerchat.help {
 	encode zstd gzip
 
-	# Proxy WebSocket & health endpoints to Rust Axum backend
-	handle /ws* {
-		reverse_proxy 127.0.0.1:8080
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		Permissions-Policy geolocation=(),camera=(),microphone=()
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 	}
 
-	handle /health {
-		reverse_proxy 127.0.0.1:8080
-	}
-
-	# Serve built Vite frontend
-	handle {
-		root * /var/www/strangerchat/frontend/dist
-		try_files {path} /index.html
-		file_server
-	}
+	reverse_proxy 127.0.0.1:8080
 }

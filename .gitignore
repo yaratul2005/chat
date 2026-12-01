@@ -18,5 +18,6 @@ backend/target/
 .DS_Store
 Thumbs.db
 *.log
+moderation-reports.jsonl
 .vscode/
 .idea/
