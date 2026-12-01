@@ -133,6 +133,7 @@ export function App() {
     let disposed = false;
     let reconnectTimer = 0;
     let heartbeatTimer = 0;
+    let reconnectDelay = 2000;
     const connect = () => {
       if (disposed) return;
       const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -140,6 +141,7 @@ export function App() {
       socketRef.current = socket;
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
+        reconnectDelay = 2000;
         setDirectoryError('');
         if (pendingTargetRef.current !== undefined) {
           const targetUserId = pendingTargetRef.current;
@@ -162,7 +164,8 @@ export function App() {
         window.clearInterval(heartbeatTimer);
         if (disposed) return;
         if (randomStatusRef.current !== 'idle') setRandomStatus('disconnected');
-        reconnectTimer = window.setTimeout(connect, 2500);
+        reconnectTimer = window.setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
       };
     };
     connect();

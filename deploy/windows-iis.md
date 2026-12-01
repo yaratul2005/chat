@@ -13,8 +13,12 @@ This is the supported deployment path for a Windows VM. IIS terminates HTTPS and
 Enable ARR proxying from an Administrator PowerShell:
 
 ```powershell
+Install-WindowsFeature Web-WebSockets
 & "$env:windir\System32\inetsrv\appcmd.exe" set config -section:system.webServer/proxy /enabled:true /commit:apphost
+& "$env:windir\System32\inetsrv\appcmd.exe" set config "strangerchat.help" -section:system.webServer/webSocket /enabled:true /commit:apphost
 ```
+
+The WebSocket Protocol role service must be installed and enabled for IIS to forward the `/ws` upgrade. Microsoft documents the role service and `system.webServer/webSocket` setting in its [IIS WebSocket configuration guide](https://learn.microsoft.com/iis/configuration/system.webserver/websocket).
 
 ## Build and run
 
