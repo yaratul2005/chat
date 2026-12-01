@@ -5,13 +5,15 @@ use axum::{
     },
     http::{
         header::{COOKIE, ORIGIN, SET_COOKIE},
-        HeaderMap, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use getrandom::fill as random_fill;
+use futures_util::TryStreamExt;
+use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -37,6 +39,15 @@ struct AppState {
     secure_cookie: bool,
     trust_proxy_headers: bool,
     reports_path: Arc<PathBuf>,
+    mongo: Option<Arc<MongoStore>>,
+}
+
+#[derive(Clone)]
+struct MongoStore {
+    database: Database,
+    sessions: Collection<Document>,
+    signup_limits: Collection<Document>,
+    chat_history: Collection<Document>,
 }
 
 #[derive(Default)]
@@ -55,11 +66,12 @@ struct MatchmakerState {
 struct StoredSession {
     profile: Profile,
     ip_hash: String,
+    browser_hash: String,
     expires_at: Instant,
     last_seen: Instant,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Profile {
     id: UserId,
     username: String,
@@ -143,6 +155,19 @@ struct InboxResponse {
     conversations: Vec<Profile>,
 }
 
+#[derive(Serialize)]
+struct ChatHistoryResponse {
+    messages: Vec<ChatHistoryMessage>,
+}
+
+#[derive(Serialize)]
+struct ChatHistoryMessage {
+    id: u64,
+    text: String,
+    from: &'static str,
+    ts: u64,
+}
+
 #[derive(Deserialize)]
 struct ReportRequest {
     reason: String,
@@ -192,6 +217,10 @@ impl ApiError {
     fn rate_limited() -> Self {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Please wait before trying again.")
     }
+
+    fn storage_unavailable() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", "The session store is temporarily unavailable. Please try again.")
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -205,7 +234,7 @@ impl IntoResponse for ApiError {
 }
 
 impl AppState {
-    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>) -> Self {
+    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>, mongo: Option<Arc<MongoStore>>) -> Self {
         let mut matchmaker = MatchmakerState::default();
         matchmaker.restricted_ips = restricted_ips;
         Self {
@@ -215,7 +244,122 @@ impl AppState {
             secure_cookie: public_origin.starts_with("https://"),
             trust_proxy_headers,
             reports_path: Arc::new(reports_path),
+            mongo,
         }
+    }
+}
+
+impl MongoStore {
+    fn new(database: Database) -> Self {
+        Self {
+            sessions: database.collection("sessions"),
+            signup_limits: database.collection("signup_limits"),
+            chat_history: database.collection("chat_history"),
+            database,
+        }
+    }
+
+    async fn initialize(&self) -> mongodb::error::Result<()> {
+        self.database.run_command(doc! { "ping": 1 }).await?;
+        for (collection, name) in [
+            ("sessions", "sessions_expiry_ttl"),
+            ("signup_limits", "signup_limits_expiry_ttl"),
+            ("chat_history", "chat_history_expiry_ttl"),
+        ] {
+            self.database.run_command(doc! {
+                "createIndexes": collection,
+                "indexes": [{ "key": { "expires_at": 1 }, "name": name, "expireAfterSeconds": 0 }]
+            }).await?;
+        }
+        self.database.run_command(doc! {
+            "createIndexes": "chat_history",
+            "indexes": [{ "key": { "participants": 1, "last_activity_at": -1 }, "name": "chat_participants_activity" }]
+        }).await?;
+        Ok(())
+    }
+
+    async fn load_sessions(&self, inner: &Mutex<MatchmakerState>) -> mongodb::error::Result<()> {
+        let mut cursor = self.sessions.find(doc! { "expires_at": { "$gt": DateTime::now() } }).await?;
+        let mut records = Vec::new();
+        while let Some(record) = cursor.try_next().await? { records.push(record); }
+        let now = Instant::now();
+        let stale_seen = now.checked_sub(Duration::from_secs(31)).unwrap_or(now);
+        let mut guard = inner.lock().await;
+        for record in records {
+            let Some(token_hash) = record.get_str("_id").ok().map(str::to_string) else { continue };
+            let Some(profile_doc) = record.get_document("profile").ok() else { continue };
+            let Ok(profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
+            let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
+            let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(DateTime::timestamp_millis) else { continue };
+            guard.sessions.insert(token_hash, StoredSession {
+                profile,
+                ip_hash,
+                browser_hash: record.get_str("browser_hash").unwrap_or_default().to_string(),
+                expires_at: instant_from_epoch_millis(expires_at_ms),
+                last_seen: stale_seen,
+            });
+        }
+        Ok(())
+    }
+
+    async fn consume_signup_limit(&self, bucket_id: &str, limit: i64) -> mongodb::error::Result<bool> {
+        let expires_at = DateTime::from_millis(unix_now_millis().saturating_add(24 * 60 * 60 * 1000));
+        for _ in 0..4 {
+            if let Some(record) = self.signup_limits.find_one(doc! { "_id": bucket_id }).await? {
+                let count = record.get_i64("count").ok()
+                    .or_else(|| record.get_i32("count").ok().map(i64::from)).unwrap_or_default();
+                if count >= limit { return Ok(false); }
+                let result = self.signup_limits.update_one(
+                    doc! { "_id": bucket_id, "count": { "$lt": limit } },
+                    doc! { "$inc": { "count": 1 } },
+                ).await?;
+                if result.matched_count == 1 { return Ok(true); }
+                continue;
+            }
+            match self.signup_limits.insert_one(doc! { "_id": bucket_id, "count": 1_i64, "expires_at": expires_at }).await {
+                Ok(_) => return Ok(true),
+                Err(error) if error.to_string().contains("E11000") => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
+    async fn store_chat_message(
+        &self,
+        sender: &Profile,
+        recipient: &Profile,
+        sender_identity: &Document,
+        recipient_identity: &Document,
+        message_id: u64,
+        text: &str,
+    ) -> Result<(), String> {
+        let lo = sender.id.min(recipient.id);
+        let hi = sender.id.max(recipient.id);
+        let conversation_id = format!("{lo}:{hi}");
+        let profiles = [
+            mongodb::bson::to_bson(if sender.id == lo { sender } else { recipient }).map_err(|error| error.to_string())?,
+            mongodb::bson::to_bson(if sender.id == hi { sender } else { recipient }).map_err(|error| error.to_string())?,
+        ];
+        let now = DateTime::now();
+        let expires_at = DateTime::from_millis(now.timestamp_millis().saturating_add(24 * 60 * 60 * 1000));
+        let message = doc! {
+            "id": message_id as i64,
+            "sender_id": sender.id as i64,
+            "sender_identity": sender_identity.clone(),
+            "recipient_identity": recipient_identity.clone(),
+            "text": text,
+            "created_at": now,
+        };
+        self.chat_history.update_one(
+            doc! { "_id": conversation_id },
+            doc! {
+                "$setOnInsert": { "participants": [lo as i64, hi as i64], "profiles": profiles, "created_at": now },
+                "$set": { "expires_at": expires_at, "last_activity_at": now },
+                "$push": { "messages": { "$each": [message], "$slice": -200 } },
+            },
+        ).upsert(true).await.map_err(|error| error.to_string())?;
+        Ok(())
     }
 }
 
@@ -245,6 +389,17 @@ async fn main() {
     if !trust_proxy_headers && !cfg!(debug_assertions) {
         eprintln!("warning: TRUST_CLOUDFLARE_HEADERS is disabled; rate limits use the direct peer address. Behind IIS/ARR this may be shared by all visitors.");
     }
+    let mongo_uri = std::env::var("MONGODB_URI").unwrap_or_else(|_| "mongodb://127.0.0.1:27017".to_string());
+    let mongo_database = std::env::var("MONGODB_DATABASE").unwrap_or_else(|_| "strangerchat".to_string());
+    let mongo_client = match Client::with_uri_str(&mongo_uri).await {
+        Ok(client) => client,
+        Err(error) => { eprintln!("invalid MONGODB_URI: {error}"); std::process::exit(2); }
+    };
+    let mongo = Arc::new(MongoStore::new(mongo_client.database(&mongo_database)));
+    if let Err(error) = mongo.initialize().await {
+        eprintln!("MongoDB is unavailable or could not initialize indexes: {error}");
+        std::process::exit(1);
+    }
     let restricted_ips = match load_restricted_ips(&reports_path).await {
         Ok(restricted_ips) => restricted_ips,
         Err(error) => {
@@ -252,7 +407,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, trust_proxy_headers, restricted_ips);
+    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, trust_proxy_headers, restricted_ips, Some(mongo.clone()));
+    if let Err(error) = mongo.load_sessions(&state.inner).await {
+        eprintln!("failed to restore active sessions from MongoDB: {error}");
+        std::process::exit(1);
+    }
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_file));
@@ -265,6 +424,7 @@ async fn main() {
         .route("/api/v1/me", put(update_me).get(get_me).delete(end_session))
         .route("/api/v1/users", get(list_users))
         .route("/api/v1/inbox", get(list_inbox))
+        .route("/api/v1/chats/{peer_id}/messages", get(list_chat_messages))
         .route("/api/v1/reports", post(create_report))
         .route("/api/v1/blocks/{user_id}", put(block_user).delete(unblock_user))
         .route("/ws", get(ws_handler))
@@ -322,6 +482,15 @@ async fn create_session(
     let request_ip = request_ip_hash(address.ip().to_string(), &headers, &state)
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "proxy_identity_unavailable", "The trusted proxy did not provide a client IP."))?;
     let requested_username = input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(validate_username).transpose()?;
+    let existing_browser_token = browser_token_from_headers(&headers);
+    let browser_token = if let Some(token) = existing_browser_token.as_deref() {
+        token.to_string()
+    } else {
+        let mut bytes = [0u8; 32];
+        random_fill(&mut bytes).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "session_error", "Could not create a secure browser token."))?;
+        encode_hex(&bytes)
+    };
+    let browser_hash = hash_token(&browser_token);
     let mut token_bytes = [0u8; 32];
     random_fill(&mut token_bytes).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "session_error", "Could not create a secure session."))?;
     let token = encode_hex(&token_bytes);
@@ -332,8 +501,7 @@ async fn create_session(
     if !consume_rate_limit(&mut guard, &rate_key, 5, Duration::from_secs(60)) {
         return Err(ApiError::rate_limited());
     }
-    let now = Instant::now();
-    guard.sessions.retain(|_, session| session.expires_at > now);
+    guard.sessions.retain(|_, session| session.expires_at > Instant::now());
     let now_unix = unix_now();
     guard.restricted_ips.retain(|_, expires_at| *expires_at > now_unix);
     if guard.restricted_ips.contains_key(&request_ip) {
@@ -347,14 +515,51 @@ async fn create_session(
     if guard.sessions.values().any(|session| session.profile.username.eq_ignore_ascii_case(&username)) {
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
+    drop(guard);
+
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let day = unix_now() / (24 * 60 * 60);
+    if !mongo.consume_signup_limit(&format!("ip:{day}:{request_ip}"), 5).await.map_err(|_| ApiError::storage_unavailable())?
+        || !mongo.consume_signup_limit(&format!("browser:{day}:{browser_hash}"), 3).await.map_err(|_| ApiError::storage_unavailable())? {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "account_limit_reached", "This browser or network has reached its account creation limit. Try again later."));
+    }
+
+    let now = Instant::now();
     let country = request_country(&headers, &state);
     let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
-    guard.sessions.insert(token_hash, StoredSession { profile: profile.clone(), ip_hash: request_ip, expires_at: now + Duration::from_secs(86_400), last_seen: now });
+    let expires_at = DateTime::from_millis(unix_now_millis().saturating_add(24 * 60 * 60 * 1000));
+    let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
+    mongo.sessions.insert_one(doc! {
+        "_id": token_hash.as_str(),
+        "profile": profile_document,
+        "ip_hash": request_ip.as_str(),
+        "browser_hash": browser_hash.as_str(),
+        "created_at": DateTime::now(),
+        "last_seen_at": DateTime::now(),
+        "expires_at": expires_at,
+    }).await.map_err(|_| ApiError::storage_unavailable())?;
+
+    let mut guard = state.inner.lock().await;
+    if guard.sessions.values().any(|session| session.profile.username.eq_ignore_ascii_case(&profile.username) && session.expires_at > Instant::now()) {
+        drop(guard);
+        let _ = mongo.sessions.delete_one(doc! { "_id": token_hash.as_str() }).await;
+        return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
+    }
+    guard.sessions.insert(token_hash, StoredSession {
+        profile: profile.clone(), ip_hash: request_ip, browser_hash: browser_hash.clone(),
+        expires_at: now + Duration::from_secs(86_400), last_seen: now,
+    });
     drop(guard);
 
     let secure = if state.secure_cookie { "; Secure" } else { "" };
     let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400{secure}");
-    Ok((StatusCode::CREATED, [(SET_COOKIE, cookie)], Json(json!({ "user": profile }))).into_response())
+    let mut response = (StatusCode::CREATED, Json(json!({ "user": profile }))).into_response();
+    response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
+    if existing_browser_token.is_none() {
+        let browser_cookie = format!("sc_browser={browser_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000{secure}");
+        response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&browser_cookie).map_err(|_| ApiError::storage_unavailable())?);
+    }
+    Ok(response)
 }
 
 async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Profile>, ApiError> {
@@ -374,7 +579,7 @@ async fn update_me(
         "male" => "Male", "female" => "Female",
         _ => return Err(ApiError::bad_request("invalid_gender", "Choose Male or Female.")),
     };
-    let token_hash = token_hash_from_headers(&headers).ok_or_else(ApiError::unauthorized)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
     let mut guard = state.inner.lock().await;
     let current = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?.profile.clone();
     let username = match input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
@@ -388,19 +593,30 @@ async fn update_me(
     session.profile.username = username;
     session.profile.age = input.age;
     session.profile.gender = gender.to_string();
-    Ok(Json(json!({ "user": session.profile })))
+    let profile = session.profile.clone();
+    drop(guard);
+    let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
+    state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.update_one(
+        doc! { "_id": token_hash.as_str() },
+        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now() } },
+    ).await.map_err(|_| ApiError::storage_unavailable())?;
+    Ok(Json(json!({ "user": profile })))
 }
 
 async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     ensure_origin(&headers, &state)?;
-    let token_hash = token_hash_from_headers(&headers).ok_or_else(ApiError::unauthorized)?;
-    let mut guard = state.inner.lock().await;
-    let session = guard.sessions.remove(&token_hash).ok_or_else(ApiError::unauthorized)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let session = {
+        let guard = state.inner.lock().await;
+        guard.sessions.get(&token_hash).cloned().ok_or_else(ApiError::unauthorized)?
+    };
     let user_id = session.profile.id;
-    if guard.restricted_users.contains(&user_id) {
-        guard.sessions.insert(token_hash, session);
+    if state.inner.lock().await.restricted_users.contains(&user_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
     }
+    state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.delete_one(doc! { "_id": token_hash.as_str() }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut guard = state.inner.lock().await;
+    guard.sessions.remove(&token_hash);
     let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == user_id).then_some(*id)).collect::<Vec<_>>();
     for client_id in client_ids {
         guard.waiting.retain(|waiting_id| *waiting_id != client_id);
@@ -445,6 +661,11 @@ async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result
     let guard = state.inner.lock().await;
     let mut user_ids = HashSet::new();
     let mut conversations = Vec::new();
+    let blocked_users = guard.blocks.iter().filter_map(|(blocker, blocked)| {
+        if *blocker == current.id { Some(*blocked) }
+        else if *blocked == current.id { Some(*blocker) }
+        else { None }
+    }).collect::<HashSet<_>>();
     for (client_id, client) in &guard.clients {
         if client.user_id != current.id { continue; }
         let Some(peer_id) = guard.pairs.get(client_id) else { continue };
@@ -453,7 +674,59 @@ async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result
         if guard.blocks.contains(&(current.id, peer.user_id)) || guard.blocks.contains(&(peer.user_id, current.id)) { continue; }
         if let Some(profile) = profile_for_user(&guard, peer.user_id) { conversations.push(profile); }
     }
+    drop(guard);
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let mut cursor = mongo.chat_history.find(doc! {
+        "participants": current.id as i64,
+        "expires_at": { "$gt": DateTime::now() },
+    }).sort(doc! { "last_activity_at": -1 }).limit(50).await.map_err(|_| ApiError::storage_unavailable())?;
+    while let Some(chat) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
+        let Some(profiles) = chat.get_array("profiles").ok() else { continue };
+        for value in profiles {
+            let Some(profile_doc) = value.as_document() else { continue };
+            let Ok(mut profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
+            if profile.id == current.id || blocked_users.contains(&profile.id) || !user_ids.insert(profile.id) { continue; }
+            profile.online = false;
+            profile.busy = false;
+            profile.waiting = false;
+            conversations.push(profile);
+        }
+    }
     Ok(Json(InboxResponse { conversations }))
+}
+
+async fn list_chat_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(peer_id): Path<UserId>,
+) -> Result<Json<ChatHistoryResponse>, ApiError> {
+    let current = authenticated_profile(&headers, &state).await?;
+    if peer_id == current.id { return Err(ApiError::bad_request("invalid_target", "You cannot open a chat with yourself.")); }
+    let guard = state.inner.lock().await;
+    if guard.blocks.contains(&(current.id, peer_id)) || guard.blocks.contains(&(peer_id, current.id)) {
+        return Ok(Json(ChatHistoryResponse { messages: Vec::new() }));
+    }
+    drop(guard);
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let lo = current.id.min(peer_id);
+    let hi = current.id.max(peer_id);
+    let conversation_id = format!("{lo}:{hi}");
+    let Some(chat) = mongo.chat_history.find_one(doc! {
+        "_id": conversation_id,
+        "participants": current.id as i64,
+        "expires_at": { "$gt": DateTime::now() },
+    }).await.map_err(|_| ApiError::storage_unavailable())? else {
+        return Ok(Json(ChatHistoryResponse { messages: Vec::new() }));
+    };
+    let messages = chat.get_array("messages").ok().into_iter().flatten().filter_map(|value| {
+        let message = value.as_document()?;
+        let id = message.get_i64("id").ok()? as u64;
+        let sender_id = message.get_i64("sender_id").ok()? as u64;
+        let text = message.get_str("text").ok()?.to_string();
+        let ts = message.get_datetime("created_at").ok()?.timestamp_millis().max(0) as u64 / 1000;
+        Some(ChatHistoryMessage { id, text, from: if sender_id == current.id { "me" } else { "them" }, ts })
+    }).collect();
+    Ok(Json(ChatHistoryResponse { messages }))
 }
 
 async fn create_report(
@@ -578,6 +851,8 @@ async fn ws_handler(
     let user_id = {
         let mut guard = state.inner.lock().await;
         let Some(session) = guard.sessions.get(&session_hash) else { return ApiError::unauthorized().into_response() };
+        let Some(browser_token) = browser_token_from_headers(&headers) else { return ApiError::unauthorized().into_response() };
+        if session.browser_hash != hash_token(&browser_token) { return ApiError::unauthorized().into_response(); }
         if session.expires_at <= Instant::now() { return ApiError::unauthorized().into_response(); }
         let user_id = session.profile.id;
         if guard.restricted_users.contains(&user_id) { return ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed.").into_response(); }
@@ -594,6 +869,22 @@ async fn ws_handler(
         }
         user_id
     };
+    let profile = {
+        let guard = state.inner.lock().await;
+        guard.sessions.get(&session_hash).map(|session| session.profile.clone())
+    };
+    let Some(profile) = profile else { return ApiError::unauthorized().into_response() };
+    let profile_document = match mongodb::bson::to_bson(&profile) {
+        Ok(value) => value,
+        Err(_) => return ApiError::storage_unavailable().into_response(),
+    };
+    let Some(mongo) = state.mongo.as_ref() else { return ApiError::storage_unavailable().into_response() };
+    if mongo.sessions.update_one(
+        doc! { "_id": session_hash.as_str() },
+        doc! { "$set": { "profile": profile_document, "last_seen_at": DateTime::now() } },
+    ).await.is_err() {
+        return ApiError::storage_unavailable().into_response();
+    }
     ws.max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
         .on_upgrade(move |socket| handle_socket(socket, state, user_id, session_hash))
@@ -672,16 +963,49 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
         ClientEvent::Message { text } => {
             let trimmed = text.trim();
             if trimmed.is_empty() || trimmed.chars().count() > 2000 { return; }
+            let prepared = {
+                let mut guard = state.inner.lock().await;
+                let Some(client) = guard.clients.get(&client_id) else { return };
+                let sender_id = client.user_id;
+                let session_hash = client.session_hash.clone();
+                if !guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now()) { return; }
+                if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) { return; }
+                let Some(peer_id) = guard.pairs.get(&client_id).copied() else { return };
+                let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
+                if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
+                let Some(sender) = profile_for_user(&guard, sender_id) else { return };
+                let Some(recipient) = profile_for_user(&guard, peer_user_id) else { return };
+                let sender_session_hash = client.session_hash.clone();
+                let peer_session_hash = guard.clients.get(&peer_id).map(|peer| peer.session_hash.clone());
+                let Some(peer_session_hash) = peer_session_hash else { return };
+                let Some(sender_session) = guard.sessions.get(&sender_session_hash) else { return };
+                let Some(peer_session) = guard.sessions.get(&peer_session_hash) else { return };
+                let sender_identity = doc! {
+                    "session_hash": sender_session_hash,
+                    "browser_hash": sender_session.browser_hash.as_str(),
+                    "ip_hash": sender_session.ip_hash.as_str(),
+                };
+                let recipient_identity = doc! {
+                    "session_hash": peer_session_hash,
+                    "browser_hash": peer_session.browser_hash.as_str(),
+                    "ip_hash": peer_session.ip_hash.as_str(),
+                };
+                (peer_id, sender, recipient, sender_identity, recipient_identity)
+            };
+            let message_id = match random_u64() {
+                Ok(id) => id & ((1u64 << 53) - 1),
+                Err(_) => return,
+            };
+            let Some(mongo) = state.mongo.as_ref() else { return };
+            if mongo.store_chat_message(&prepared.1, &prepared.2, &prepared.3, &prepared.4, message_id, trimmed).await.is_err() {
+                let mut guard = state.inner.lock().await;
+                send_event(&mut guard, client_id, ServerEvent::Error { code: "storage_unavailable".to_string() });
+                return;
+            }
             let mut guard = state.inner.lock().await;
-            let Some(client) = guard.clients.get(&client_id) else { return };
-            let sender_id = client.user_id;
-            let session_hash = client.session_hash.clone();
-            if !guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now()) { return; }
-            if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) { return; }
-            let Some(peer_id) = guard.pairs.get(&client_id).copied() else { return };
-            let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
-            if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
-            send_event(&mut guard, peer_id, ServerEvent::Message { from: "stranger", text: trimmed.to_string(), ts: unix_now() });
+            if guard.pairs.get(&client_id) == Some(&prepared.0) {
+                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "stranger", text: trimmed.to_string(), ts: unix_now() });
+            }
         }
         ClientEvent::Typing { is_typing } => {
             if !allow_client_event(client_id, "typing", 80, Duration::from_secs(10), state).await { return; }
@@ -845,20 +1169,27 @@ async fn cleanup_client(client_id: ClientId, state: &AppState) {
 }
 
 async fn authenticated_profile(headers: &HeaderMap, state: &AppState) -> Result<Profile, ApiError> {
-    let token_hash = token_hash_from_headers(headers).ok_or_else(ApiError::unauthorized)?;
-    let mut guard = state.inner.lock().await;
-    let profile = guard.sessions.get(&token_hash).map(|session| {
-        (session.profile.clone(), session.expires_at)
-    }).ok_or_else(ApiError::unauthorized)?;
-    if profile.1 <= Instant::now() { return Err(ApiError::unauthorized()); }
-    let user_id = profile.0.id;
-    if guard.restricted_users.contains(&user_id) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
-    }
-    if let Some(session) = guard.sessions.get_mut(&token_hash) {
-        session.last_seen = Instant::now();
-    }
-    Ok(profile.0)
+    let token_hash = bound_session_hash(headers, state).await.ok_or_else(ApiError::unauthorized)?;
+    let profile = {
+        let mut guard = state.inner.lock().await;
+        let expires_at = guard.sessions.get(&token_hash).map(|session| session.expires_at).ok_or_else(ApiError::unauthorized)?;
+        if expires_at <= Instant::now() { return Err(ApiError::unauthorized()); }
+        let user_id = guard.sessions.get(&token_hash).map(|session| session.profile.id).ok_or_else(ApiError::unauthorized)?;
+        if guard.restricted_users.contains(&user_id) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
+        }
+        let country = request_country(headers, state);
+        if let Some(session) = guard.sessions.get_mut(&token_hash) {
+            session.last_seen = Instant::now();
+            if session.profile.country == "ZZ" && country != "ZZ" { session.profile.country = country; }
+            session.profile.clone()
+        } else { return Err(ApiError::unauthorized()); }
+    };
+    let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
+    state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.update_one(
+        doc! { "_id": token_hash.as_str() }, doc! { "$set": { "last_seen_at": DateTime::now(), "profile": profile_document } },
+    ).await.map_err(|_| ApiError::storage_unavailable())?;
+    Ok(profile)
 }
 
 fn token_hash_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -866,6 +1197,24 @@ fn token_hash_from_headers(headers: &HeaderMap) -> Option<String> {
     let token = cookie.split(';').filter_map(|item| item.trim().split_once('=')).find_map(|(name, value)| (name == "sc_session").then_some(value))?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
     Some(hash_token(token))
+}
+
+async fn bound_session_hash(headers: &HeaderMap, state: &AppState) -> Option<String> {
+    let token_hash = token_hash_from_headers(headers)?;
+    let browser_token = browser_token_from_headers(headers)?;
+    let browser_hash = hash_token(&browser_token);
+    let guard = state.inner.lock().await;
+    guard.sessions.get(&token_hash)
+        .filter(|session| session.browser_hash == browser_hash && session.expires_at > Instant::now())
+        .map(|_| token_hash)
+}
+
+fn browser_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(COOKIE)?.to_str().ok()?;
+    let token = cookie.split(';').filter_map(|item| item.trim().split_once('='))
+        .find_map(|(name, value)| (name == "sc_browser").then_some(value))?;
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    Some(token.to_string())
 }
 
 fn hash_token(token: &str) -> String {
@@ -974,6 +1323,18 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0)
 }
 
+fn unix_now_millis() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis().min(i64::MAX as u128) as i64).unwrap_or(0)
+}
+
+fn instant_from_epoch_millis(timestamp: i64) -> Instant {
+    let now = Instant::now();
+    let difference = timestamp.abs_diff(unix_now_millis()).min((48 * 60 * 60 * 1000) as u64);
+    let duration = Duration::from_millis(difference);
+    if timestamp >= unix_now_millis() { now.checked_add(duration).unwrap_or(now) }
+    else { now.checked_sub(duration).unwrap_or(now) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, MatchmakerState};
@@ -1001,8 +1362,8 @@ mod tests {
     #[test]
     fn cloudflare_client_ip_is_used_only_when_proxy_headers_are_trusted() {
         let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-connecting-ip"), HeaderValue::from_static("203.0.113.10"))]);
-        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
-        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new(), None);
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new(), None);
         let trusted_ip = super::hash_token("203.0.113.10");
         let untrusted_ip = super::hash_token("127.0.0.1");
         assert_eq!(request_ip_hash("127.0.0.1".to_string(), &headers, &trusted), Some(trusted_ip));
@@ -1013,8 +1374,8 @@ mod tests {
     #[test]
     fn cloudflare_country_is_validated_and_requires_trust() {
         let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-ipcountry"), HeaderValue::from_static("bd"))]);
-        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new());
-        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new());
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new(), None);
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new(), None);
         assert_eq!(request_country(&headers, &trusted), "BD");
         assert_eq!(request_country(&headers, &untrusted), "ZZ");
     }

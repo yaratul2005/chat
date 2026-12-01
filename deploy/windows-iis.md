@@ -22,7 +22,9 @@ The WebSocket Protocol role service must be installed and enabled for IIS to for
 
 ## Build and run
 
-Stop the existing backend process, pull the reviewed `main` branch, build the SPA, then build and run the Rust server:
+Install MongoDB Community Server on the same VM as a Windows service. Keep MongoDB bound to loopback and do not open port `27017` in the Azure NSG or Windows Firewall. The backend defaults to `mongodb://127.0.0.1:27017`, database `strangerchat`; override these with `MONGODB_URI` and `MONGODB_DATABASE` if the local instance uses authentication.
+
+Start MongoDB before the Rust backend. Stop the existing backend process, pull the reviewed `main` branch, build the SPA, then build and run the Rust server:
 
 ```powershell
 cd C:\website
@@ -38,9 +40,13 @@ $env:STATIC_DIR = "C:\website\frontend\dist"
 $env:PUBLIC_ORIGIN = "https://strangerchat.help"
 $env:TRUST_CLOUDFLARE_HEADERS = "true"
 $env:REPORTS_PATH = "C:\website\data\moderation-reports.jsonl"
+$env:MONGODB_URI = "mongodb://127.0.0.1:27017"
+$env:MONGODB_DATABASE = "strangerchat"
 cargo build --locked --release
 .\target\release\strangerchat-backend.exe
 ```
+
+Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and expire after 24 hours. A separate HttpOnly `sc_browser` cookie is hashed for browser-level signup limits. MongoDB stores hashed IP identifiers for network-level limits; raw IP addresses and browser fingerprints are not stored. The app allows up to 3 new sessions per browser cookie and 5 per IP per UTC day. Chat messages are stored for up to 24 hours after the latest message, with a maximum of 200 messages per pair; MongoDB TTL indexes remove expired records.
 
 For boot startup, schedule `C:\website\deploy\start-strangerchat.ps1` in Task Scheduler (At startup; run whether the user is logged on or not; restart the task after failure). The script binds only to loopback and writes reports under `C:\website\data`.
 

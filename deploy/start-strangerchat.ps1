@@ -13,6 +13,8 @@ $env:STATIC_DIR = $staticPath
 $env:PUBLIC_ORIGIN = 'https://strangerchat.help'
 $env:TRUST_CLOUDFLARE_HEADERS = 'true'
 $env:REPORTS_PATH = Join-Path $dataPath 'moderation-reports.jsonl'
+if (-not $env:MONGODB_URI) { $env:MONGODB_URI = 'mongodb://127.0.0.1:27017' }
+if (-not $env:MONGODB_DATABASE) { $env:MONGODB_DATABASE = 'strangerchat' }
 
 Set-Location $backendPath
 & (Join-Path $backendPath 'target\release\strangerchat-backend.exe')
