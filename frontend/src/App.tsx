@@ -134,6 +134,7 @@ export function App() {
   const [directoryReload, setDirectoryReload] = useState(0);
   const [onlineUserCount, setOnlineUserCount] = useState(0);
   const [inboxCount, setInboxCount] = useState(0);
+  const [inboxHasNewMessage, setInboxHasNewMessage] = useState(false);
   const [reportNote, setReportNote] = useState('');
   const [reportError, setReportError] = useState('');
   const [reportSaving, setReportSaving] = useState(false);
@@ -383,6 +384,12 @@ export function App() {
         void loadChatHistory(peer.id);
       } else if (data.type === 'message') {
         setStrangerTyping(false);
+        setInboxHasNewMessage(true);
+        void fetch('/api/v1/inbox', { credentials: 'same-origin' }).then(async (response) => {
+          if (!response.ok) return;
+          const payload = await readApiJson<{ conversations?: ServerProfile[] }>(response);
+          setInboxCount(payload.conversations?.length ?? 0);
+        }).catch(() => undefined);
         setRandomMessages((current) => [...current, { id: Date.now() + Math.random(), text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
       } else if (data.type === 'typing') {
         setStrangerTyping(data.is_typing);
@@ -518,13 +525,13 @@ export function App() {
     }
   }
 
-  return <div className="app-shell" aria-busy={profileLoading}>
+  return <div className={`app-shell${mobileChatOpen ? ' mobile-chat-open' : ''}`} aria-busy={profileLoading}>
     <aside className="rail" aria-label="Main navigation">
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
         <button className={`rail-button${section === 'people' ? ' rail-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); }} aria-label="Discover people" aria-current={section === 'people' ? 'page' : undefined}><Icon name="people" /><span>Discover</span></button>
       <button className="rail-button mobile-random" onClick={() => startRandomChat()} aria-label="Start a random chat"><Icon name="chat" /><span>Chat</span></button>
-        <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); }} aria-label="Open inbox" aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className="rail-badge" />}</button>
+        <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); }} aria-label={inboxHasNewMessage ? 'Open inbox, new message' : 'Open inbox'} aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className={`rail-badge${inboxHasNewMessage ? ' rail-badge-new' : ''}`} />}</button>
       </nav>
       <div className="rail-bottom">
         <button className="rail-button theme-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /><span>Theme</span></button>
@@ -539,11 +546,11 @@ export function App() {
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
         <header className="directory-header">
-          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{onlineUserCount}</span></button><button className={filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(true); setSection('inbox'); }}>Inbox <span>{unreadTotal}</span></button></div>
+          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{onlineUserCount}</span></button><button className={`${filterInbox ? 'tab-active ' : ''}${inboxHasNewMessage ? 'inbox-has-new' : ''}`} onClick={() => { setFilterInbox(true); setSection('inbox'); setInboxHasNewMessage(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} conversations, new message` : `Inbox, ${unreadTotal} conversations`}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>
-          {peopleLoading ? <div className="empty-list" role="status"><span className="empty-icon"><Icon name="people" /></span><strong>Loading {filterInbox ? 'conversations' : 'people'}…</strong></div> : directoryError ? <div className="empty-list" role="alert"><span className="empty-icon"><Icon name="close" /></span><strong>Couldn’t load {filterInbox ? 'inbox' : 'people'}</strong><p>{directoryError}</p><button onClick={() => { setDirectoryError(''); setDirectoryReload((value) => value + 1); }}>Retry</button></div> : visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name={filterInbox ? 'chat' : 'people'} /></span><strong>{filterInbox ? 'No active conversations' : 'No one is online yet'}</strong><p>{filterInbox ? 'Your current live chats will appear here.' : 'Keep this page open to appear in the online list.'}</p></div>}
+          {peopleLoading ? <div className="people-skeleton" role="status" aria-label={`Loading ${filterInbox ? 'conversations' : 'people'}`}><span className="sr-only">Loading {filterInbox ? 'conversations' : 'people'}…</span>{[0, 1, 2].map((item) => <div className="skeleton-person" key={item}><span className="skeleton-avatar" /><span className="skeleton-copy"><i /><i /></span></div>)}</div> : directoryError ? <div className="empty-list" role="alert"><span className="empty-icon"><Icon name="close" /></span><strong>Couldn’t load {filterInbox ? 'inbox' : 'people'}</strong><p>{directoryError}</p><button onClick={() => { setDirectoryError(''); setDirectoryReload((value) => value + 1); }}>Retry</button></div> : visiblePeople.length ? visiblePeople.map((person) => <PersonRow key={person.id} person={person} active={activeId === person.id} onClick={() => openConversation(person)} showPreview={filterInbox} />) : <div className="empty-list"><span className="empty-icon"><Icon name={filterInbox ? 'chat' : 'people'} /></span><strong>{filterInbox ? 'No active conversations' : 'No one is online yet'}</strong><p>{filterInbox ? 'Your current live chats will appear here.' : 'Keep this page open to appear in the online list.'}</p></div>}
         </div>
         <footer className="directory-footer"><span><Icon name="shield" size={15} /> Your safety comes first</span><button onClick={() => setNotice('You are chatting anonymously. Be kind and look out for each other.')}>Safety tips</button></footer>
       </section>

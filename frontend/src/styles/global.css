@@ -83,6 +83,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .presence-label.is-online { color: var(--online); }
 .dot-separator { color: var(--muted); }
 .unread-count { min-width: 19px; height: 19px; display: grid; place-items: center; padding: 0 5px; border-radius: 50%; color: white; background: var(--accent); font-size: 10px; font-weight: 700; }
+.directory-tabs button.inbox-has-new span { color: var(--on-danger); background: var(--danger); box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 42%, transparent); animation: inbox-alert-pulse 1.15s ease-out 2; }
+.rail-badge-new { background: var(--danger); box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 50%, transparent); animation: inbox-alert-pulse 1.15s ease-out 2; }
+.people-skeleton { display: flex; flex-direction: column; gap: 9px; padding: 2px 12px 10px; }
+.skeleton-person { min-height: 60px; display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: var(--radius-full); background: var(--person-bg); }
+.skeleton-avatar { width: 44px; height: 44px; flex: 0 0 44px; border-radius: 50%; background: var(--avatar-fill); opacity: .55; }
+.skeleton-copy { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+.skeleton-copy i { width: min(48%, 122px); height: 8px; display: block; border-radius: var(--radius-full); background: var(--muted); opacity: .32; }
+.skeleton-copy i:last-child { width: min(67%, 168px); height: 7px; opacity: .2; }
 .person-row:has(.row-time) { align-items: flex-start; padding-top: 13px; }
 .person-row:has(.row-time) .person-subline { display: block; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-time { margin-left: auto; font-size: 9px; white-space: nowrap; }
@@ -194,6 +202,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 @keyframes message-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes modal-in { from { opacity: 0; transform: translateY(5px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes inbox-alert-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 42%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes chat-canvas-in { from { opacity: .6; transform: translateX(10px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes typing-bounce { to { opacity: .4; transform: translateY(-2px); } }
 
 @media (min-width: 1500px) { .workspace { border-right: 1px solid var(--line); border-left: 1px solid var(--line); } }
@@ -213,6 +223,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory, .conversation { position: absolute; inset: 0; height: 100%; }
   .directory-hidden, .conversation { display: none; }
   .conversation.conversation-mobile-open { display: flex; }
+  .app-shell.mobile-chat-open .composer-suggestions { display: none; }
+  .app-shell.mobile-chat-open .conversation { animation: chat-canvas-in 160ms ease-out both; }
   .back-button { display: grid; }
   .people-list { padding-right: 18px; padding-left: 18px; }
   .person-row { min-height: 74px; }
@@ -238,6 +250,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory-heading { align-items: flex-end; }
   .directory h1 { font-size: 24px; }
   .rail-nav { gap: 3px; }
+  .app-shell.mobile-chat-open .rail-nav { display: none; }
   .rail-button { width: 44px; min-width: 44px; gap: 0; padding: 0; justify-content: center; }
   .rail-button span { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .rail-mobile-actions { display: flex; align-items: center; gap: 3px; }
@@ -259,9 +272,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .chat-body { width: 100%; padding: 18px 16px 18px; }
   .message-content { max-width: 82%; }
   .composer-wrap { width: 100%; padding: 0 12px 9px; }
-  .composer-suggestions { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
-  .composer-suggestions > span { flex: 0 0 auto; }
-  .composer-suggestions button { flex: 0 0 auto; }
   .composer { min-height: 51px; }
   .composer-tool { width: 33px; flex-basis: 33px; }
   .emoji-tool { display: none; }

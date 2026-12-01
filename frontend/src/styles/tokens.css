@@ -21,6 +21,7 @@
   --online: #148f43;
   --offline: #d64550;
   --danger: #c92a3a;
+  --on-danger: #ffffff;
   --avatar-fill: #85838a;
   --avatar-text: #ffffff;
   --shadow: 0 18px 50px rgba(20, 19, 20, .14);
@@ -62,6 +63,7 @@
   --online: #66c391;
   --offline: #f08b8e;
   --danger: #f08b8e;
+  --on-danger: #141314;
   --avatar-fill: #77757c;
   --avatar-text: #ffffff;
   --shadow: 0 18px 50px rgba(0, 0, 0, .35);
