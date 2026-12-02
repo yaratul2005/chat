@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#f8f8f7" />
     <meta name="robots" content="index, follow, max-image-preview:large" />
     <title>Talk to Strangers Online — Free Text Chat | StrangerChat</title>
-    <meta name="description" content="Talk to strangers online with StrangerChat, a free text chat for adults 18+. Browse online profiles or start a one-to-one random chat—no email or app download required." />
+    <meta name="description" content="Talk to strangers online with free, one-to-one text chat for adults 18+. Browse profiles or start random chat—no email account or app download required." />
     <link rel="canonical" href="https://strangerchat.help/" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48.png" />
@@ -32,40 +32,84 @@
     <meta name="twitter:image" content="https://strangerchat.help/og-strangerchat.jpg" />
     <meta name="twitter:image:alt" content="The StrangerChat logo with the message: Talk to strangers online. Start with hello." />
     <script type="application/ld+json">
-      [
-        {
-          "@context": "https://schema.org",
-          "@type": "Organization",
-          "@id": "https://strangerchat.help/#organization",
-          "name": "StrangerChat",
-          "url": "https://strangerchat.help/",
-          "logo": {
-            "@type": "ImageObject",
-            "url": "https://strangerchat.help/strangerchat-logo.png",
-            "width": 360,
-            "height": 280
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://strangerchat.help/#organization",
+            "name": "StrangerChat",
+            "url": "https://strangerchat.help/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://strangerchat.help/apple-touch-icon.png",
+              "width": 180,
+              "height": 180
+            }
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://strangerchat.help/#website",
+            "name": "StrangerChat",
+            "alternateName": ["StrangerChat.help", "strangerchat.help"],
+            "url": "https://strangerchat.help/",
+            "description": "Free, one-to-one text chat for adults to meet people online.",
+            "publisher": { "@id": "https://strangerchat.help/#organization" },
+            "inLanguage": "en"
+          },
+          {
+            "@type": "WebPage",
+            "@id": "https://strangerchat.help/#webpage",
+            "url": "https://strangerchat.help/",
+            "name": "Talk to Strangers Online — Free Text Chat | StrangerChat",
+            "description": "Talk to strangers online with free, one-to-one text chat for adults 18+. Browse profiles or start random chat—no email account or app download required.",
+            "isPartOf": { "@id": "https://strangerchat.help/#website" },
+            "about": { "@id": "https://strangerchat.help/#webapplication" },
+            "primaryImageOfPage": {
+              "@type": "ImageObject",
+              "url": "https://strangerchat.help/landing-portrait.webp",
+              "width": 900,
+              "height": 1125
+            },
+            "inLanguage": "en"
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://strangerchat.help/#webapplication",
+            "name": "StrangerChat",
+            "url": "https://strangerchat.help/chat",
+            "applicationCategory": "CommunicationApplication",
+            "operatingSystem": "Any",
+            "browserRequirements": "A modern web browser with JavaScript enabled.",
+            "isAccessibleForFree": true,
+            "audience": {
+              "@type": "PeopleAudience",
+              "requiredMinAge": 18
+            },
+            "featureList": [
+              "One-to-one text chat",
+              "Online user directory",
+              "Random chat matching",
+              "Block and report controls"
+            ],
+            "publisher": { "@id": "https://strangerchat.help/#organization" },
+            "inLanguage": "en"
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://strangerchat.help/#faq",
+            "isPartOf": { "@id": "https://strangerchat.help/#webpage" },
+            "mainEntity": [
+              { "@type": "Question", "name": "Is StrangerChat free?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. You can use StrangerChat without paying or downloading an app." } },
+              { "@type": "Question", "name": "Do I need to make an account?", "acceptedAnswer": { "@type": "Answer", "text": "You do not need an email or password account. Before chatting, create a session profile with your age and gender; a username is optional. Other people may see your username, age, gender, and approximate country." } },
+              { "@type": "Question", "name": "Is StrangerChat text-only?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. StrangerChat currently supports text conversations, so you do not need a camera or microphone." } },
+              { "@type": "Question", "name": "Who can use StrangerChat?", "acceptedAnswer": { "@type": "Answer", "text": "StrangerChat is intended for adults aged 18 and over. Please do not use the service if you are under 18." } },
+              { "@type": "Question", "name": "Can I stop chatting at any time?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. You can leave a conversation whenever you choose. Use the in-app safety controls to block or report a person when needed." } },
+              { "@type": "Question", "name": "How can I stay safer while chatting?", "acceptedAnswer": { "@type": "Answer", "text": "Avoid sharing your address, passwords, financial details, or other sensitive information. You can leave a conversation and use the available block and report tools if something feels wrong." } }
+            ]
           }
-        },
-        {
-          "@context": "https://schema.org",
-          "@type": "WebSite",
-          "name": "StrangerChat",
-          "url": "https://strangerchat.help/",
-          "description": "A free text chat for adults to meet people and start one-to-one conversations.",
-          "publisher": { "@id": "https://strangerchat.help/#organization" }
-        },
-        {
-          "@context": "https://schema.org",
-          "@type": "FAQPage",
-          "mainEntity": [
-            { "@type": "Question", "name": "Is StrangerChat free?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. You can use StrangerChat without paying or downloading an app." } },
-            { "@type": "Question", "name": "Do I need to make an account?", "acceptedAnswer": { "@type": "Answer", "text": "You do not need an email or password account. Before chatting, create a session profile with your age and gender; a username is optional. Other people may see your username, age, gender, and approximate country." } },
-            { "@type": "Question", "name": "Is StrangerChat text-only?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. StrangerChat currently supports text conversations, so you do not need a camera or microphone." } },
-            { "@type": "Question", "name": "Who can use StrangerChat?", "acceptedAnswer": { "@type": "Answer", "text": "StrangerChat is intended for adults aged 18 and over. Please do not use the service if you are under 18." } },
-            { "@type": "Question", "name": "How can I stay safer while chatting?", "acceptedAnswer": { "@type": "Answer", "text": "Avoid sharing your address, passwords, financial details, or other sensitive information. You can leave a conversation and use the available block and report tools if something feels wrong." } }
-          ]
-        }
-      ]
+        ]
+      }
     </script>
   </head>
   <body>
