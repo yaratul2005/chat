@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
+use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
 use getrandom::fill as random_fill;
 use futures_util::TryStreamExt;
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
@@ -41,6 +42,8 @@ struct AppState {
     trust_proxy_headers: bool,
     reports_path: Arc<PathBuf>,
     mongo: Option<Arc<MongoStore>>,
+    admin_username: Option<String>,
+    admin_password_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -49,6 +52,10 @@ struct MongoStore {
     sessions: Collection<Document>,
     signup_limits: Collection<Document>,
     chat_history: Collection<Document>,
+    moderation_reports: Collection<Document>,
+    moderation_restrictions: Collection<Document>,
+    admin_sessions: Collection<Document>,
+    admin_audit: Collection<Document>,
 }
 
 #[derive(Default)]
@@ -183,6 +190,71 @@ struct ReportRecord {
     created_at: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct AdminReport {
+    report_id: u64,
+    reporter_id: UserId,
+    #[serde(default)]
+    reporter_username: String,
+    target_id: UserId,
+    #[serde(default)]
+    target_username: String,
+    reason: String,
+    note: Option<String>,
+    created_at: u64,
+    #[serde(default = "default_report_status")]
+    status: String,
+    #[serde(default)]
+    review_note: Option<String>,
+    #[serde(default)]
+    reviewed_by: Option<String>,
+    #[serde(default)]
+    reviewed_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AdminAuditRecord {
+    actor: String,
+    action: String,
+    target_type: String,
+    target_id: String,
+    note: Option<String>,
+    created_at: u64,
+}
+
+#[derive(Serialize)]
+struct AdminUserRecord {
+    id: UserId,
+    username: String,
+    age: u8,
+    gender: String,
+    country: String,
+    online: bool,
+    busy: bool,
+    restricted: bool,
+    last_seen_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct AdminLoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AdminReportUpdate {
+    status: String,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AdminRestrictionRequest {
+    reason: String,
+}
+
+fn default_report_status() -> String { "open".to_string() }
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -238,6 +310,8 @@ impl AppState {
             trust_proxy_headers,
             reports_path: Arc::new(reports_path),
             mongo,
+            admin_username: std::env::var("ADMIN_USERNAME").ok().filter(|value| !value.trim().is_empty()),
+            admin_password_hash: std::env::var("ADMIN_PASSWORD_HASH").ok().filter(|value| !value.trim().is_empty()),
         }
     }
 }
@@ -248,6 +322,10 @@ impl MongoStore {
             sessions: database.collection("sessions"),
             signup_limits: database.collection("signup_limits"),
             chat_history: database.collection("chat_history"),
+            moderation_reports: database.collection("moderation_reports"),
+            moderation_restrictions: database.collection("moderation_restrictions"),
+            admin_sessions: database.collection("admin_sessions"),
+            admin_audit: database.collection("admin_audit"),
             database,
         }
     }
@@ -259,6 +337,7 @@ impl MongoStore {
             ("sessions", "sessions_expiry_ttl"),
             ("signup_limits", "signup_limits_expiry_ttl"),
             ("chat_history", "chat_history_expiry_ttl"),
+            ("admin_sessions", "admin_sessions_expiry_ttl"),
         ] {
             self.database.run_command(doc! {
                 "createIndexes": collection,
@@ -273,6 +352,56 @@ impl MongoStore {
             "createIndexes": "chat_history",
             "indexes": [{ "key": { "participants": 1, "last_activity_at": -1 }, "name": "chat_participants_activity" }]
         }).await?;
+        self.database.run_command(doc! {
+            "createIndexes": "moderation_reports",
+            "indexes": [{ "key": { "status": 1, "created_at": -1 }, "name": "moderation_status_created" }, { "key": { "target_id": 1, "reason": 1, "status": 1 }, "name": "moderation_target_reason_status" }]
+        }).await?;
+        self.database.run_command(doc! {
+            "createIndexes": "admin_audit",
+            "indexes": [{ "key": { "created_at": -1 }, "name": "admin_audit_created" }]
+        }).await?;
+        Ok(())
+    }
+
+    async fn import_legacy_reports(&self, reports_path: &PathBuf) -> Result<(), String> {
+        let contents = match tokio::fs::read_to_string(reports_path).await {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        for line in contents.lines() {
+            let Ok(report) = serde_json::from_str::<ReportRecord>(line) else {
+                eprintln!("warning: skipping unreadable report during admin migration");
+                continue;
+            };
+            let mut safe_report = report;
+            safe_report.report_id &= (1u64 << 53) - 1;
+            let Ok(mut document) = mongodb::bson::to_document(&safe_report) else { continue };
+            let report_key = safe_report.report_id.to_string();
+            document.insert("_id", report_key.clone());
+            document.insert("report_id", safe_report.report_id as i64);
+            document.insert("status", "open");
+            document.insert("review_note", mongodb::bson::Bson::Null);
+            document.insert("reviewed_by", mongodb::bson::Bson::Null);
+            document.insert("reviewed_at", mongodb::bson::Bson::Null);
+            self.moderation_reports.update_one(doc! { "_id": report_key }, doc! { "$setOnInsert": document }).upsert(true).await.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn load_admin_restrictions(&self, inner: &Mutex<ChatState>) -> mongodb::error::Result<()> {
+        let mut restricted = HashSet::new();
+        let mut cursor = self.moderation_restrictions.find(doc! {}).await?;
+        while let Some(record) = cursor.try_next().await? {
+            if let Ok(user_id) = record.get_i64("user_id") { restricted.insert(user_id as UserId); }
+        }
+        let mut reports = self.moderation_reports.find(doc! {
+            "reason": "Looks under 18", "status": { "$in": ["open", "reviewed", "actioned"] }
+        }).await?;
+        while let Some(record) = reports.try_next().await? {
+            if let Ok(user_id) = record.get_i64("target_id") { restricted.insert(user_id as UserId); }
+        }
+        inner.lock().await.restricted_users.extend(restricted);
         Ok(())
     }
 
@@ -367,6 +496,25 @@ impl MongoStore {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--hash-admin-password") {
+        let password = match rpassword::prompt_password("New admin password (minimum 16 characters): ") {
+            Ok(password) if password.chars().count() >= 16 && password.len() <= 1024 => password,
+            Ok(_) => { eprintln!("password must be at least 16 characters and no more than 1024 bytes"); std::process::exit(2); }
+            Err(error) => { eprintln!("could not read password: {error}"); std::process::exit(2); }
+        };
+        let mut salt_bytes = [0u8; 16];
+        if let Err(error) = random_fill(&mut salt_bytes) { eprintln!("could not generate salt: {error}"); std::process::exit(2); }
+        let salt = match SaltString::encode_b64(&salt_bytes) {
+            Ok(salt) => salt,
+            Err(error) => { eprintln!("could not encode salt: {error}"); std::process::exit(2); }
+        };
+        match Argon2::default().hash_password(password.as_bytes(), &salt) {
+            Ok(hash) => println!("{hash}"),
+            Err(error) => { eprintln!("could not hash password: {error}"); std::process::exit(2); }
+        }
+        return;
+    }
+
     let public_origin = match std::env::var("PUBLIC_ORIGIN") {
         Ok(origin) if !origin.trim().is_empty() => origin.trim().trim_end_matches('/').to_string(),
         _ if cfg!(debug_assertions) => "http://localhost:8080".to_string(),
@@ -402,6 +550,10 @@ async fn main() {
         eprintln!("MongoDB is unavailable or could not initialize indexes: {error}");
         std::process::exit(1);
     }
+    if let Err(error) = mongo.import_legacy_reports(&reports_path).await {
+        eprintln!("failed to migrate legacy moderation reports: {error}");
+        std::process::exit(1);
+    }
     let restricted_ips = match load_restricted_ips(&reports_path).await {
         Ok(restricted_ips) => restricted_ips,
         Err(error) => {
@@ -413,6 +565,15 @@ async fn main() {
     if let Err(error) = mongo.load_sessions(&state.inner).await {
         eprintln!("failed to restore active sessions from MongoDB: {error}");
         std::process::exit(1);
+    }
+    if let Err(error) = mongo.load_admin_restrictions(&state.inner).await {
+        eprintln!("failed to restore moderation restrictions: {error}");
+        std::process::exit(1);
+    }
+    if state.admin_username.is_none() || state.admin_password_hash.is_none() {
+        eprintln!("admin portal is disabled until ADMIN_USERNAME and ADMIN_PASSWORD_HASH are configured");
+    } else if PasswordHash::new(state.admin_password_hash.as_deref().unwrap_or_default()).is_err() {
+        eprintln!("admin portal is disabled because ADMIN_PASSWORD_HASH is not a valid Argon2 PHC hash");
     }
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
@@ -443,6 +604,15 @@ async fn main() {
         .route("/api/v1/chats/{peer_id}/messages", get(list_chat_messages))
         .route("/api/v1/reports", post(create_report))
         .route("/api/v1/blocks/{user_id}", put(block_user).delete(unblock_user))
+        .route("/api/v1/admin/status", get(admin_status))
+        .route("/api/v1/admin/login", post(admin_login))
+        .route("/api/v1/admin/session", get(admin_session).delete(admin_logout))
+        .route("/api/v1/admin/overview", get(admin_overview))
+        .route("/api/v1/admin/users", get(admin_users))
+        .route("/api/v1/admin/users/{user_id}/restriction", put(admin_restrict_user).delete(admin_release_user))
+        .route("/api/v1/admin/reports", get(admin_reports))
+        .route("/api/v1/admin/reports/{report_id}", put(admin_update_report))
+        .route("/api/v1/admin/audit", get(admin_audit_log))
         .route("/ws", get(ws_handler))
         .fallback_service(spa_service)
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -474,6 +644,273 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let guard = state.inner.lock().await;
     let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>().len();
     Json(HealthResponse { status: "ok", service: "strangerchat.help", engine: "rust-axum-tokio", online_users })
+}
+
+async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let configured = state.admin_username.is_some()
+        && state.admin_password_hash.as_deref().is_some_and(|hash| PasswordHash::new(hash).is_ok());
+    Json(json!({ "configured": configured }))
+}
+
+async fn admin_login(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<AdminLoginRequest>,
+) -> Result<Response, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let (Some(username), Some(password_hash)) = (state.admin_username.as_deref(), state.admin_password_hash.as_deref()) else {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "admin_not_configured", "Admin access has not been configured on this server."));
+    };
+    if input.username.len() > 128 || input.password.len() > 1024 {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "admin_login_failed", "The username or password is incorrect."));
+    }
+    let source_hash = request_ip_hash(address.ip().to_string(), &headers, &state)
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "client_ip_unavailable", "The server could not verify the client network address."))?;
+    let rate_key = format!("admin-login:{source_hash}");
+    {
+        let mut guard = state.inner.lock().await;
+        if !consume_rate_limit(&mut guard, &rate_key, 8, Duration::from_secs(15 * 60)) {
+            return Err(ApiError::rate_limited());
+        }
+    }
+    let parsed_hash = PasswordHash::new(password_hash)
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "admin_not_configured", "Admin access has not been configured correctly."))?;
+    let password_valid = Argon2::default().verify_password(input.password.as_bytes(), &parsed_hash).is_ok();
+    if input.username != username || !password_valid {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "admin_login_failed", "The username or password is incorrect."));
+    }
+
+    let mut token_bytes = [0u8; 32];
+    random_fill(&mut token_bytes).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "admin_session_error", "Could not create an admin session."))?;
+    let token = encode_hex(&token_bytes);
+    let token_hash = hash_token(&token);
+    let expires_at_ms = unix_now_millis().saturating_add(12 * 60 * 60 * 1000);
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.admin_sessions.insert_one(doc! {
+        "_id": token_hash,
+        "username": username,
+        "created_at": DateTime::now(),
+        "expires_at": DateTime::from_millis(expires_at_ms),
+    }).await.map_err(|_| ApiError::storage_unavailable())?;
+    write_admin_audit(mongo, username, "login", "admin", username, None).await?;
+    let secure = if state.secure_cookie { "; Secure" } else { "" };
+    let cookie = format!("sc_admin={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{secure}");
+    let mut response = Json(json!({ "authenticated": true, "username": username })).into_response();
+    response.headers_mut().insert(SET_COOKIE, HeaderValue::from_str(&cookie)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "admin_session_error", "Could not create an admin session."))?);
+    Ok(response)
+}
+
+async fn admin_session(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    let username = require_admin(&headers, &state).await?;
+    Ok(Json(json!({ "authenticated": true, "username": username })))
+}
+
+async fn admin_logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    if let Some(token_hash) = admin_token_hash_from_headers(&headers) {
+        if let Some(mongo) = state.mongo.as_ref() {
+            mongo.admin_sessions.delete_one(doc! { "_id": token_hash }).await.map_err(|_| ApiError::storage_unavailable())?;
+            write_admin_audit(mongo, &username, "logout", "admin", &username, None).await?;
+        }
+    }
+    let secure = if state.secure_cookie { "; Secure" } else { "" };
+    let cookie = format!("sc_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}");
+    let mut response = Json(json!({ "authenticated": false })).into_response();
+    response.headers_mut().insert(SET_COOKIE, HeaderValue::from_str(&cookie)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "admin_session_error", "Could not close the admin session."))?);
+    Ok(response)
+}
+
+async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    let username = require_admin(&headers, &state).await?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let (user_count, online_count, restricted_count) = {
+        let guard = state.inner.lock().await;
+        let now = Instant::now();
+        let active = guard.sessions.values().filter(|session| session.expires_at > now).collect::<Vec<_>>();
+        let online = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>();
+        (active.len(), online.len(), guard.restricted_users.len())
+    };
+    let open_reports = mongo.moderation_reports.count_documents(doc! { "status": "open" }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut cursor = mongo.admin_audit.find(doc! {}).sort(doc! { "created_at": -1 }).limit(8).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut recent_activity = Vec::<AdminAuditRecord>::new();
+    while let Some(record) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
+        if let Ok(item) = mongodb::bson::from_document::<AdminAuditRecord>(record) { recent_activity.push(item); }
+    }
+    Ok(Json(json!({ "username": username, "users": user_count, "online": online_count, "restricted": restricted_count, "open_reports": open_reports, "recent_activity": recent_activity })))
+}
+
+async fn admin_users(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&headers, &state).await?;
+    let search = query.get("q").map(|value| value.trim().to_ascii_lowercase()).unwrap_or_default();
+    let guard = state.inner.lock().await;
+    let now = Instant::now();
+    let now_epoch = unix_now();
+    let online_ids = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>();
+    let busy_ids = guard.pairs.keys().filter_map(|client_id| guard.clients.get(client_id).map(|client| client.user_id)).collect::<HashSet<_>>();
+    let mut users = guard.sessions.values().filter(|session| session.expires_at > now).filter_map(|session| {
+        let id = session.profile.id;
+        let username = session.profile.username.clone();
+        if !search.is_empty() && !username.to_ascii_lowercase().contains(&search) && !id.to_string().contains(&search) { return None; }
+        let online = online_ids.contains(&id);
+        let elapsed = now.saturating_duration_since(session.last_seen).as_secs();
+        let remaining = session.expires_at.saturating_duration_since(now).as_secs();
+        Some(AdminUserRecord {
+            id,
+            username,
+            age: session.profile.age,
+            gender: session.profile.gender.clone(),
+            country: session.profile.country.clone(),
+            online,
+            busy: busy_ids.contains(&id),
+            restricted: guard.restricted_users.contains(&id),
+            last_seen_at: now_epoch.saturating_sub(elapsed),
+            expires_at: now_epoch.saturating_add(remaining),
+        })
+    }).collect::<Vec<_>>();
+    users.sort_by(|left, right| right.online.cmp(&left.online).then_with(|| left.username.cmp(&right.username)));
+    users.truncate(100);
+    Ok(Json(json!({ "users": users })))
+}
+
+async fn admin_reports(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&headers, &state).await?;
+    let status = query.get("status").map(String::as_str).unwrap_or("open");
+    if !["open", "reviewed", "actioned", "dismissed", "all"].contains(&status) {
+        return Err(ApiError::bad_request("invalid_report_status", "Choose a valid report status."));
+    }
+    let filter = if status == "all" { doc! {} } else { doc! { "status": status } };
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let mut cursor = mongo.moderation_reports.find(filter).sort(doc! { "created_at": -1 }).limit(100).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut reports = Vec::<AdminReport>::new();
+    while let Some(record) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
+        if let Ok(report) = mongodb::bson::from_document::<AdminReport>(record) { reports.push(report); }
+    }
+    Ok(Json(json!({ "reports": reports })))
+}
+
+async fn admin_update_report(State(state): State<AppState>, headers: HeaderMap, Path(report_id): Path<String>, Json(input): Json<AdminReportUpdate>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    if !["open", "reviewed", "actioned", "dismissed"].contains(&input.status.as_str()) {
+        return Err(ApiError::bad_request("invalid_report_status", "Choose a valid report status."));
+    }
+    let note = input.note.map(|value| value.trim().chars().take(2000).collect::<String>()).filter(|value| !value.is_empty());
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let report = mongo.moderation_reports.find_one(doc! { "_id": &report_id }).await.map_err(|_| ApiError::storage_unavailable())?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "report_not_found", "That report could not be found."))?;
+    mongo.moderation_reports.update_one(doc! { "_id": &report_id }, doc! { "$set": {
+        "status": input.status.as_str(), "review_note": note.clone(), "reviewed_by": username.as_str(), "reviewed_at": unix_now() as i64
+    }}).await.map_err(|_| ApiError::storage_unavailable())?;
+    write_admin_audit(mongo, &username, &format!("report_{}", input.status), "report", &report_id, note.clone()).await?;
+    if report.get_str("reason").is_ok_and(|reason| reason.eq_ignore_ascii_case("Looks under 18")) {
+        let target_id = report.get_i64("target_id").ok().map(|id| id as UserId);
+        if let Some(target_id) = target_id {
+            if input.status == "dismissed" {
+                let unresolved = mongo.moderation_reports.count_documents(doc! {
+                    "target_id": target_id as i64,
+                    "reason": "Looks under 18",
+                    "status": { "$in": ["open", "reviewed", "actioned"] }
+                }).await.map_err(|_| ApiError::storage_unavailable())?;
+                let manual = mongo.moderation_restrictions.find_one(doc! { "_id": target_id.to_string() }).await.map_err(|_| ApiError::storage_unavailable())?.is_some();
+                if unresolved == 0 && !manual { state.inner.lock().await.restricted_users.remove(&target_id); }
+            } else {
+                state.inner.lock().await.restricted_users.insert(target_id);
+            }
+        }
+    }
+    Ok(Json(json!({ "updated": true })))
+}
+
+async fn admin_restrict_user(State(state): State<AppState>, headers: HeaderMap, Path(user_id): Path<UserId>, Json(input): Json<AdminRestrictionRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    let reason = input.reason.trim().chars().take(250).collect::<String>();
+    if reason.len() < 3 { return Err(ApiError::bad_request("invalid_reason", "Add a short reason for the restriction.")); }
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let profile_exists = state.inner.lock().await.sessions.values().any(|session| session.profile.id == user_id && session.expires_at > Instant::now());
+    if !profile_exists { return Err(ApiError::new(StatusCode::NOT_FOUND, "user_not_found", "That active user could not be found.")); }
+    mongo.moderation_restrictions.update_one(doc! { "_id": user_id.to_string() }, doc! { "$set": {
+        "user_id": user_id as i64, "reason": reason.as_str(), "created_at": unix_now() as i64, "created_by": username.as_str()
+    }}).upsert(true).await.map_err(|_| ApiError::storage_unavailable())?;
+    state.inner.lock().await.restricted_users.insert(user_id);
+    disconnect_restricted_user(&state, user_id).await;
+    write_admin_audit(mongo, &username, "user_restricted", "user", &user_id.to_string(), Some(reason)).await?;
+    Ok(Json(json!({ "restricted": true })))
+}
+
+async fn admin_release_user(State(state): State<AppState>, headers: HeaderMap, Path(user_id): Path<UserId>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.moderation_restrictions.delete_one(doc! { "_id": user_id.to_string() }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let underage_reports = mongo.moderation_reports.count_documents(doc! {
+        "target_id": user_id as i64,
+        "reason": "Looks under 18",
+        "status": { "$in": ["open", "reviewed", "actioned"] }
+    }).await.map_err(|_| ApiError::storage_unavailable())?;
+    if underage_reports == 0 { state.inner.lock().await.restricted_users.remove(&user_id); }
+    write_admin_audit(mongo, &username, "user_restriction_released", "user", &user_id.to_string(), None).await?;
+    Ok(Json(json!({ "restricted": false })))
+}
+
+async fn admin_audit_log(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&headers, &state).await?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let mut cursor = mongo.admin_audit.find(doc! {}).sort(doc! { "created_at": -1 }).limit(100).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut events = Vec::<AdminAuditRecord>::new();
+    while let Some(record) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
+        if let Ok(event) = mongodb::bson::from_document::<AdminAuditRecord>(record) { events.push(event); }
+    }
+    Ok(Json(json!({ "events": events })))
+}
+
+async fn disconnect_restricted_user(state: &AppState, user_id: UserId) {
+    let mut guard = state.inner.lock().await;
+    let clients = guard.clients.iter().filter_map(|(client_id, client)| (client.user_id == user_id).then_some(*client_id)).collect::<Vec<_>>();
+    for client_id in clients {
+        if let Some(peer_id) = guard.pairs.remove(&client_id) {
+            guard.pairs.remove(&peer_id);
+            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
+        }
+        send_event(&mut guard, client_id, ServerEvent::SessionEnded);
+        guard.clients.remove(&client_id);
+    }
+    broadcast_presence(&mut guard);
+}
+
+async fn write_admin_audit(mongo: &MongoStore, actor: &str, action: &str, target_type: &str, target_id: &str, note: Option<String>) -> Result<(), ApiError> {
+    mongo.admin_audit.insert_one(doc! {
+        "actor": actor,
+        "action": action,
+        "target_type": target_type,
+        "target_id": target_id,
+        "note": note,
+        "created_at": unix_now() as i64,
+    }).await.map_err(|_| ApiError::storage_unavailable())?;
+    Ok(())
+}
+
+fn admin_token_hash_from_headers(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(COOKIE)?.to_str().ok()?;
+    let token = cookie.split(';').filter_map(|item| item.trim().split_once('='))
+        .find_map(|(name, value)| (name == "sc_admin").then_some(value))?;
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    Some(hash_token(token))
+}
+
+async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<String, ApiError> {
+    let token_hash = admin_token_hash_from_headers(headers).ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "admin_unauthorized", "Sign in to access the admin portal."))?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let record = mongo.admin_sessions.find_one(doc! {
+        "_id": token_hash,
+        "expires_at": { "$gt": DateTime::now() },
+    }).await.map_err(|_| ApiError::storage_unavailable())?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "admin_unauthorized", "Sign in to access the admin portal."))?;
+    Ok(record.get_str("username").unwrap_or("owner").to_string())
 }
 
 async fn create_session(
@@ -806,7 +1243,7 @@ async fn create_report(
         (target_id, target_session.profile.username.clone(), target_session.ip_hash.clone())
     };
     let record = ReportRecord {
-        report_id: random_u64().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "report_error", "The report could not be saved."))?,
+        report_id: random_u64().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "report_error", "The report could not be saved."))? & ((1u64 << 53) - 1),
         reporter_id: reporter.id,
         reporter_username: reporter.username.clone(),
         target_id,
@@ -816,11 +1253,24 @@ async fn create_report(
         note,
         created_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0),
     };
-    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(state.reports_path.as_ref()).await
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "report_storage_unavailable", "The report could not be saved. Please try again."))?;
-    let mut encoded = serde_json::to_vec(&record).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "report_error", "The report could not be saved."))?;
-    encoded.push(b'\n');
-    file.write_all(&encoded).await.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "report_storage_unavailable", "The report could not be saved. Please try again."))?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let mut report_document = mongodb::bson::to_document(&record).map_err(|_| ApiError::storage_unavailable())?;
+    report_document.insert("_id", record.report_id.to_string());
+    report_document.insert("status", "open");
+    report_document.insert("review_note", mongodb::bson::Bson::Null);
+    report_document.insert("reviewed_by", mongodb::bson::Bson::Null);
+    report_document.insert("reviewed_at", mongodb::bson::Bson::Null);
+    mongo.moderation_reports.insert_one(report_document).await.map_err(|_| ApiError::storage_unavailable())?;
+    if let Ok(mut file) = tokio::fs::OpenOptions::new().create(true).append(true).open(state.reports_path.as_ref()).await {
+        if let Ok(mut encoded) = serde_json::to_vec(&record) {
+            encoded.push(b'\n');
+            if let Err(error) = file.write_all(&encoded).await {
+                eprintln!("warning: moderation report {} was saved to MongoDB but not to the legacy JSONL mirror: {error}", record.report_id);
+            }
+        }
+    } else {
+        eprintln!("warning: moderation report {} was saved to MongoDB but its legacy JSONL mirror could not be opened", record.report_id);
+    }
     if reason.eq_ignore_ascii_case("Looks under 18") {
         let mut guard = state.inner.lock().await;
         guard.restricted_users.insert(target_id);

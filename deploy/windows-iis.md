@@ -60,6 +60,23 @@ Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and ex
 
 For boot startup, schedule `C:\website\deploy\start-strangerchat.ps1` in Task Scheduler (At startup; run whether the user is logged on or not; restart the task after failure). The script binds only to loopback and writes reports under `C:\website\data`.
 
+## Owner admin portal
+
+The private moderation and operations console is served at `https://strangerchat.help/admin`. It has no default credentials and remains locked until both `ADMIN_USERNAME` and `ADMIN_PASSWORD_HASH` are configured for the backend process. The password hash uses Argon2; the raw password is never saved by the application. Admin sessions are separate from guest sessions, stored as token hashes in MongoDB, expire after 12 hours, and use an HttpOnly, SameSite=Strict cookie. Reports and administrative decisions are stored in MongoDB; the existing JSONL report file is retained as a migration/backup mirror.
+
+After building the release executable, run this from an elevated PowerShell. The executable prompts for the password without echoing it and prints an Argon2 hash. Store the hash and username in machine environment variables so the scheduled backend process can read them; never commit the hash or the raw password to Git.
+
+```powershell
+cd C:\website\backend
+$adminHash = (& .\target\release\strangerchat-backend.exe --hash-admin-password).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $adminHash.StartsWith('$argon2')) { throw 'Admin password hash generation failed.' }
+[Environment]::SetEnvironmentVariable('ADMIN_USERNAME', 'ratul', 'Machine')
+[Environment]::SetEnvironmentVariable('ADMIN_PASSWORD_HASH', $adminHash, 'Machine')
+Remove-Variable adminHash
+```
+
+Restart the scheduled task (a running process does not inherit environment changes), deploy the newly built `frontend/dist`, then open `/admin` and sign in. Change the password by generating a new hash and replacing the machine environment variable, then restart the backend. Limit Windows administrator access because machine environment variables are available to privileged local users. The portal lists guest sessions and their expiry, handles reports, applies/releases account restrictions, and records owner actions. It does not show IP hashes or raw IP addresses.
+
 Only set `TRUST_CLOUDFLARE_HEADERS=true` after direct origin access is blocked as described above. The included startup script sets it for the Cloudflare-fronted deployment. The backend uses `CF-Connecting-IP` for per-IP limits and temporary under-18 restrictions, and `CF-IPCountry` for the country display. Keep the report file on access-controlled storage and include it in encrypted backups with a documented retention period.
 
 Run the executable under a Windows service manager for automatic restart and boot startup; do not rely on an interactive PowerShell window for public service. Configure that service with the same environment variables and working directory `C:\website\backend`.
