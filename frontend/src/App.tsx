@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import emojiFlags from 'emoji-flags';
 
 type Gender = 'Male' | 'Female';
-type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean };
+type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean; temporary?: boolean };
 type Person = {
   id: number; name: string; age: number; gender: Gender; country: string; countryCode: string;
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
@@ -40,13 +40,12 @@ function countryFlagEmoji(countryCode: string) {
   return String.fromCodePoint(base + normalizedCode.charCodeAt(0) - 65, base + normalizedCode.charCodeAt(1) - 65);
 }
 
-type MatchmakerEvent =
+type ChatEvent =
   | { type: 'presence'; users: ServerProfile[]; online_count: number }
-  | { type: 'queued'; position: number; online_users: number }
-  | { type: 'matched'; session_id: string; common_interests: string[]; peer: ServerProfile }
-  | { type: 'message'; from: 'stranger'; text: string; ts: number }
+  | { type: 'chat_started'; session_id: string; peer: ServerProfile }
+  | { type: 'message'; from: 'peer'; text: string; ts: number }
   | { type: 'typing'; is_typing: boolean }
-  | { type: 'stranger_left' }
+  | { type: 'peer_left' }
   | { type: 'session_ended' }
   | { type: 'error'; code: string }
   | { type: 'pong' };
@@ -97,16 +96,16 @@ export function App() {
   const [people, setPeople] = useState<Person[]>([]);
   const [onlinePeople, setOnlinePeople] = useState<Person[]>([]);
   const [activeId, setActiveId] = useState(1);
-  const [randomMode, setRandomMode] = useState(false);
-  const [randomStatus, setRandomStatus] = useState<'idle' | 'connecting' | 'queued' | 'matched' | 'disconnected'>('idle');
-  const randomStatusRef = useRef(randomStatus);
-  randomStatusRef.current = randomStatus;
-  const [queuePosition, setQueuePosition] = useState(0);
-  const [randomMessages, setRandomMessages] = useState<Message[]>([]);
-  const [randomPeer, setRandomPeer] = useState<Person | null>(null);
+  const [directChatOpen, setDirectChatOpen] = useState(false);
+  const [chatStatus, setChatStatus] = useState<'idle' | 'connecting' | 'connected' | 'disconnected'>('idle');
+  const chatStatusRef = useRef(chatStatus);
+  chatStatusRef.current = chatStatus;
+  const [chatMessages, setChatMessages] = useState<Message[]>([]);
+  const [chatPeer, setChatPeer] = useState<Person | null>(null);
+  const [hasSentMessage, setHasSentMessage] = useState(false);
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
-  const pendingTargetRef = useRef<number | null | undefined>(undefined);
+  const pendingTargetRef = useRef<number | undefined>(undefined);
   const directoryHasLoadedRef = useRef(false);
   const typingTimerRef = useRef<number | null>(null);
   const [section, setSection] = useState<'people' | 'inbox'>('people');
@@ -157,24 +156,24 @@ export function App() {
         if (pendingTargetRef.current !== undefined) {
           const targetUserId = pendingTargetRef.current;
           pendingTargetRef.current = undefined;
-          socket.send(JSON.stringify({ type: 'find_match', interests: [], ...(targetUserId ? { target_user_id: targetUserId } : {}) }));
+          socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
         }
         heartbeatTimer = window.setInterval(() => {
           if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
         }, 25000);
       };
-      socket.onmessage = (frame) => handleMatchmakerMessage(frame, socket);
+      socket.onmessage = (frame) => handleChatMessage(frame, socket);
       socket.onerror = () => {
-        if (socketRef.current === socket && randomStatusRef.current !== 'idle') {
-          setRandomStatus('disconnected');
-          setRandomMessages([{ id: Date.now(), text: 'The connection dropped. Reconnecting…', from: 'system', time: '' }]);
+        if (socketRef.current === socket && chatStatusRef.current !== 'idle') {
+          setChatStatus('disconnected');
+          setChatMessages([{ id: Date.now(), text: 'The connection dropped. Reconnecting…', from: 'system', time: '', temporary: true }]);
         }
       };
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
         window.clearInterval(heartbeatTimer);
         if (disposed) return;
-        if (randomStatusRef.current !== 'idle') setRandomStatus('disconnected');
+        if (chatStatusRef.current !== 'idle') setChatStatus('disconnected');
         reconnectTimer = window.setTimeout(connect, reconnectDelay);
         reconnectDelay = Math.min(reconnectDelay * 2, 30000);
       };
@@ -284,10 +283,9 @@ export function App() {
     id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false, busy: false, waiting: false,
     color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
-  const activePerson: Person = randomMode
-    ? { ...(randomPeer ?? { ...selectedPerson, id: -1, name: 'Stranger', age: 0 }), messages: randomMessages, online: randomStatus === 'matched' }
+  const activePerson: Person = directChatOpen
+    ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: chatStatus === 'connected' }
     : selectedPerson;
-  const hasSentMessage = activePerson.messages.some((message) => message.from === 'me');
   const unreadTotal = inboxCount;
   const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
     return filterInbox || filter === 'All' || person.gender === filter;
@@ -297,22 +295,23 @@ export function App() {
     if (person.busy && !filterInbox) { setNotice('That person is already in a chat.'); return; }
     if (!person.online && !filterInbox) { setNotice(`${person.name} is offline right now.`); return; }
     setActiveId(person.id);
-    if (filterInbox && randomPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
-      setRandomMode(true);
-      setRandomStatus('matched');
+    if (filterInbox && chatPeer?.id === person.id && socketRef.current?.readyState === WebSocket.OPEN) {
+      setDirectChatOpen(true);
+      setChatStatus('connected');
       setMobileChatOpen(true);
       return;
     }
     if (filterInbox) {
-      setRandomMode(true);
+      setDirectChatOpen(true);
       setMobileChatOpen(true);
-      setRandomPeer(person);
-      setRandomStatus('disconnected');
-      setRandomMessages([{ id: Date.now(), text: 'Previous messages are kept for up to 24 hours. Start a new chat to continue.', from: 'system', time: '' }]);
+      setChatPeer(person);
+      setHasSentMessage(false);
+      setChatStatus('disconnected');
+      setChatMessages([{ id: Date.now(), text: 'Previous messages are kept for up to 24 hours. This person is not currently in a live chat.', from: 'system', time: '' }]);
       void loadChatHistory(person.id);
       return;
     }
-    startRandomChat(person.id);
+    startDirectChat(person.id);
   }
 
   async function loadChatHistory(peerId: number) {
@@ -321,7 +320,7 @@ export function App() {
       if (!response.ok) return;
       const payload = await readApiJson<{ messages?: Array<{ id: number; text: string; from: 'me' | 'them'; ts: number }> }>(response);
       const history = (payload.messages ?? []).map((message) => ({ id: message.id, text: message.text, from: message.from, time: formatTimestamp(message.ts) } satisfies Message));
-      setRandomMessages((current) => {
+      setChatMessages((current) => {
         const intro = current.filter((message) => message.from === 'system');
         const live = current.filter((message) => message.from !== 'system');
         const liveIds = new Set(live.map((message) => message.id));
@@ -336,12 +335,13 @@ export function App() {
     event?.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    if (randomMode) {
+    if (directChatOpen) {
       const socket = socketRef.current;
-      if (randomStatus !== 'matched' || socket?.readyState !== WebSocket.OPEN) return;
+      if (chatStatus !== 'connected' || socket?.readyState !== WebSocket.OPEN) return;
       socket.send(JSON.stringify({ type: 'typing', is_typing: false }));
       socket.send(JSON.stringify({ type: 'message', text }));
-      setRandomMessages((current) => [...current, { id: Date.now(), text, from: 'me', time: formatTimestamp() }]);
+      setChatMessages((current) => [...current, { id: Date.now(), text, from: 'me', time: formatTimestamp() }]);
+      setHasSentMessage(true);
       setDraft('');
       setStrangerTyping(false);
       return;
@@ -353,10 +353,10 @@ export function App() {
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendMessage(); }
   }
 
-  function handleMatchmakerMessage(frame: MessageEvent, socket: WebSocket) {
+  function handleChatMessage(frame: MessageEvent, socket: WebSocket) {
     if (socketRef.current !== socket) return;
     try {
-      const data = JSON.parse(frame.data) as MatchmakerEvent;
+      const data = JSON.parse(frame.data) as ChatEvent;
       if (data.type === 'presence') {
         const presentPeople = data.users.map(toPerson);
         const presentIds = new Set(presentPeople.map((person) => person.id));
@@ -368,20 +368,16 @@ export function App() {
           return next;
         });
         setDirectoryError('');
-      } else if (data.type === 'queued') {
-        setQueuePosition(data.position);
-        setRandomStatus('queued');
-        setRandomMessages([{ id: Date.now(), text: data.online_users <= 1 ? 'You’re first in line. Keep this window open while we wait for someone to join.' : `You’re #${data.position} in line. We’ll connect you as soon as someone is available.`, from: 'system', time: '' }]);
-      } else if (data.type === 'matched') {
+      } else if (data.type === 'chat_started') {
         const peer = toPerson(data.peer);
-        setRandomMode(true);
+        setDirectChatOpen(true);
         setMobileChatOpen(true);
         setActiveId(peer.id);
-        setRandomStatus('matched');
-        setQueuePosition(0);
+        setChatStatus('connected');
         setStrangerTyping(false);
-        setRandomPeer(peer);
-        setRandomMessages([{ id: Date.now(), text: data.common_interests.length ? `You’re connected. You both like ${data.common_interests.join(', ')}.` : 'You’re connected. Say hello whenever you’re ready.', from: 'system', time: '' }]);
+        setChatPeer(peer);
+        setHasSentMessage(false);
+        setChatMessages([{ id: Date.now(), text: `You’re chatting with ${peer.name}. Say hello whenever you’re ready.`, from: 'system', time: '', temporary: true }]);
         void loadChatHistory(peer.id);
       } else if (data.type === 'message') {
         setStrangerTyping(false);
@@ -391,70 +387,56 @@ export function App() {
           const payload = await readApiJson<{ conversations?: ServerProfile[] }>(response);
           setInboxCount(payload.conversations?.length ?? 0);
         }).catch(() => undefined);
-        setRandomMessages((current) => [...current, { id: Date.now() + Math.random(), text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
+        setChatMessages((current) => [...current, { id: Date.now() + Math.random(), text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
       } else if (data.type === 'typing') {
         setStrangerTyping(data.is_typing);
-      } else if (data.type === 'stranger_left') {
-        setRandomStatus('disconnected');
-        setRandomPeer(null);
+      } else if (data.type === 'peer_left') {
+        setChatStatus('disconnected');
+        setChatPeer(null);
         setStrangerTyping(false);
-        setRandomMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Find someone new when you’re ready.', from: 'system', time: '' }]);
+        setChatMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Choose another person whenever you’re ready.', from: 'system', time: '' }]);
       } else if (data.type === 'session_ended') {
         socket.close();
         setSessionUser(null);
         setProfileOpen(true);
-        setRandomStatus('disconnected');
-        setRandomMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
+        setChatStatus('disconnected');
+        setChatMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
       } else if (data.type === 'error') {
-        setRandomStatus('disconnected');
-        setRandomMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer online. Choose someone else or start a random chat.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
+        setChatStatus('disconnected');
+        setChatMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer available for a live chat. Choose someone else.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
       }
     } catch {
       setNotice('The chat server sent a message the app could not read.');
     }
   }
 
-  function startRandomChat(targetUserId?: number) {
+  function startDirectChat(targetUserId: number) {
     if (!sessionUser) { setProfileOpen(true); return; }
-    setRandomMode(true);
+    setDirectChatOpen(true);
     setMobileChatOpen(true);
+    setHasSentMessage(false);
     setDraft('');
     setStrangerTyping(false);
-    setRandomPeer(null);
-    setQueuePosition(0);
-    setRandomMessages([{ id: Date.now(), text: 'Connecting to the matchmaker…', from: 'system', time: '' }]);
-    setRandomStatus('connecting');
-    pendingTargetRef.current = targetUserId ?? null;
+    setChatPeer(directoryPeople.find((person) => person.id === targetUserId) ?? selectedPerson);
+    setChatMessages([{ id: Date.now(), text: 'Opening your selected chat…', from: 'system', time: '', temporary: true }]);
+    setChatStatus('connecting');
+    pendingTargetRef.current = targetUserId;
     const socket = socketRef.current;
     if (socket?.readyState === WebSocket.OPEN) {
       pendingTargetRef.current = undefined;
-      socket.send(JSON.stringify({ type: 'find_match', interests: [], ...(targetUserId ? { target_user_id: targetUserId } : {}) }));
-      if (targetUserId) setRandomMessages([{ id: Date.now(), text: 'Connecting you with that person…', from: 'system', time: '' }]);
+      socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
     } else if (socket?.readyState === WebSocket.CONNECTING) {
-      setRandomMessages([{ id: Date.now(), text: 'Connecting to the chat server…', from: 'system', time: '' }]);
+      setChatMessages([{ id: Date.now(), text: 'Connecting to the chat server…', from: 'system', time: '', temporary: true }]);
     } else {
-      setRandomStatus('disconnected');
-      setRandomMessages([{ id: Date.now(), text: 'Reconnecting to the chat server… Try again in a moment.', from: 'system', time: '' }]);
+      setChatStatus('disconnected');
+      setChatMessages([{ id: Date.now(), text: 'Reconnecting to the chat server… Try again in a moment.', from: 'system', time: '', temporary: true }]);
     }
-  }
-
-  function skipRandomChat() {
-    const socket = socketRef.current;
-    if (socket?.readyState !== WebSocket.OPEN) {
-      startRandomChat();
-      return;
-    }
-    setRandomStatus('queued');
-    setQueuePosition(0);
-    setStrangerTyping(false);
-    setRandomMessages([{ id: Date.now(), text: 'Finding someone new…', from: 'system', time: '' }]);
-    socket.send(JSON.stringify({ type: 'skip' }));
   }
 
   function updateDraft(value: string) {
     setDraft(value);
     const socket = socketRef.current;
-    if (!randomMode || randomStatus !== 'matched' || socket?.readyState !== WebSocket.OPEN) return;
+    if (!directChatOpen || chatStatus !== 'connected' || socket?.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({ type: 'typing', is_typing: value.length > 0 }));
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     typingTimerRef.current = window.setTimeout(() => {
@@ -509,18 +491,18 @@ export function App() {
   }
 
   async function blockActivePerson() {
-    if (!randomPeer) return;
+    if (!chatPeer) return;
     try {
-      const response = await fetch(`/api/v1/blocks/${randomPeer.id}`, { method: 'PUT', credentials: 'same-origin' });
+      const response = await fetch(`/api/v1/blocks/${chatPeer.id}`, { method: 'PUT', credentials: 'same-origin' });
       if (!response.ok) throw new Error('Could not block this person. Try again.');
       setReportOpen(false);
       socketRef.current?.close();
       socketRef.current = null;
-      setRandomStatus('disconnected');
-      setRandomPeer(null);
-      setRandomMode(false);
+      setChatStatus('disconnected');
+      setChatPeer(null);
+      setDirectChatOpen(false);
       setMobileChatOpen(false);
-      setNotice(`${randomPeer.name} was blocked for this session.`);
+      setNotice(`${chatPeer.name} was blocked for this session.`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not block this person.');
     }
@@ -531,7 +513,6 @@ export function App() {
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
         <button className={`rail-button${section === 'people' ? ' rail-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); }} aria-label="Discover people" aria-current={section === 'people' ? 'page' : undefined}><Icon name="people" /><span>Discover</span></button>
-      <button className="rail-button mobile-random" onClick={() => startRandomChat()} aria-label="Start a random chat"><Icon name="chat" /><span>Chat</span></button>
         <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); }} aria-label={inboxHasNewMessage ? 'Open inbox, new message' : 'Open inbox'} aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className={`rail-badge${inboxHasNewMessage ? ' rail-badge-new' : ''}`} />}</button>
       </nav>
       <div className="rail-bottom">
@@ -560,23 +541,23 @@ export function App() {
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
-          <div className="conversation-person"><strong>{randomMode ? randomPeer ? `${randomPeer.name}, ${randomPeer.age}` : 'A stranger' : `${activePerson.name}, ${activePerson.age}`}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{randomMode ? randomStatus === 'matched' ? 'Connected' : randomStatus === 'queued' ? queuePosition ? `Waiting · #${queuePosition}` : 'Finding someone' : randomStatus === 'connecting' ? 'Connecting' : 'Disconnected' : activePerson.online ? 'Online now' : activePerson.lastSeen}{!randomMode && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{countryFlagEmoji(activePerson.countryCode) ?? (activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode)}</span></>}</span></div>
-          <div className="conversation-actions">{randomMode && <button className="safety-action next-action" onClick={skipRandomChat}><span>Next</span><span aria-hidden="true">↻</span></button>}{randomMode && randomStatus === 'matched' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}<button className="safety-action" disabled={!randomMode || randomStatus !== 'matched'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>{!randomMode && <button className="icon-button more-button" onClick={() => setNotice('Start a live chat to see conversation actions.')} aria-label="More conversation actions"><Icon name="more" /></button>}</div>
+          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{directChatOpen ? chatStatus === 'connected' ? 'Connected' : chatStatus === 'connecting' ? 'Connecting' : 'Disconnected' : 'Select a user from the directory'}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{countryFlagEmoji(activePerson.countryCode) ?? (activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode)}</span></>}</span></div>
+          <div className="conversation-actions">{directChatOpen && chatStatus === 'connected' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}{directChatOpen && <button className="safety-action" disabled={chatStatus !== 'connected'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>}</div>
         </header>
-        <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>{randomMode ? 'Live one-to-one chat. Keep personal details private.' : "You're chatting with someone new. Keep personal details private."}</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
+        <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
         <div className="chat-body" aria-live="polite">
           <div className="day-divider"><span />Today<span /></div>
-          {(!randomMode || randomStatus === 'matched') && <div className="match-intro"><Avatar person={activePerson} /><div><strong>{randomMode ? 'You’re chatting with a stranger' : `You matched with ${activePerson.name}`}</strong><span>{randomMode ? 'A new conversation, just between you two' : `${activePerson.country} · ${activePerson.interests.slice(0, 2).join(' & ')}`}</span></div></div>}
-          {activePerson.messages.map((message) => message.from === 'system' ? <div key={message.id} className="msg-system">{message.text}</div> : <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
+          {directChatOpen && <div className="chat-intro"><Avatar person={activePerson} /><div><strong>Chat with {chatPeer?.name ?? activePerson.name}</strong><span>{activePerson.country} · Choose people directly from the users list</span></div></div>}
+          {activePerson.messages.map((message) => message.from === 'system' ? <div key={message.id} className={`msg-system${message.temporary ? ' is-temporary' : ''}`}>{message.text}</div> : <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
             {message.from === 'them' && <Avatar person={activePerson} small />}
             <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && <span className={message.read ? 'message-read' : ''} aria-label={message.read ? 'Read' : 'Sent'}><Icon name="check" size={13} /></span>}</span></div>
           </div>)}
-          {strangerTyping && <div className="typing-indicator"><Avatar person={activePerson} small /><span><i /><i /><i /></span><em>Stranger is typing</em></div>}
-          {!randomMode && <div className="conversation-empty"><span className="empty-icon"><Icon name="chat" /></span><strong>Choose someone who is waiting</strong><p>Or select Chat to join the random match queue.</p></div>}
+          {strangerTyping && <div className="typing-indicator"><Avatar person={activePerson} small /><span><i /><i /><i /></span><em>{chatPeer?.name ?? 'They'} are typing</em></div>}
+          {!directChatOpen && <div className="conversation-empty"><span className="empty-icon"><Icon name="people" /></span><strong>Choose someone from the users list</strong><p>See who's online, then open their profile to start a direct chat.</p></div>}
         </div>
         <div className="composer-wrap">
           <div className="composer-suggestions"><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
-          <form className="composer" onSubmit={sendMessage}><button type="button" className="composer-tool" aria-label="Add an image" disabled onClick={() => setNotice('Image sharing is not available yet.')}><Icon name="image" /></button><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={randomMode && randomStatus !== 'matched' ? 'Waiting for a match…' : 'Write a message…'} aria-label="Write a message" maxLength={2000} disabled={!randomMode || randomStatus !== 'matched'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={!randomMode || randomStatus !== 'matched'}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || !randomMode || randomStatus !== 'matched'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
+          <form className="composer" onSubmit={sendMessage}><button type="button" className="composer-tool" aria-label="Add an image" disabled onClick={() => setNotice('Image sharing is not available yet.')}><Icon name="image" /></button><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={directChatOpen && chatStatus !== 'connected' ? 'This chat is not connected' : 'Write a message…'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={!directChatOpen || chatStatus !== 'connected'}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
           <p className="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
         </div>
       </section>

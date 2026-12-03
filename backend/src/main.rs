@@ -35,7 +35,7 @@ const SESSION_TTL_SECONDS: u64 = 29 * 24 * 60 * 60;
 #[derive(Clone)]
 struct AppState {
     next_client_id: Arc<AtomicU64>,
-    inner: Arc<Mutex<MatchmakerState>>,
+    inner: Arc<Mutex<ChatState>>,
     allowed_origins: Arc<HashSet<String>>,
     secure_cookie: bool,
     trust_proxy_headers: bool,
@@ -52,9 +52,8 @@ struct MongoStore {
 }
 
 #[derive(Default)]
-struct MatchmakerState {
+struct ChatState {
     clients: HashMap<ClientId, ClientEntry>,
-    waiting: VecDeque<ClientId>,
     pairs: HashMap<ClientId, ClientId>,
     sessions: HashMap<String, StoredSession>,
     blocks: HashSet<(UserId, UserId)>,
@@ -88,21 +87,16 @@ struct ClientEntry {
     tx: Tx,
     user_id: UserId,
     session_hash: String,
-    interests: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientEvent {
-    FindMatch {
-        #[serde(default)]
-        interests: Vec<String>,
-        #[serde(default)]
-        target_user_id: Option<UserId>,
+    StartChat {
+        target_user_id: UserId,
     },
     Message { text: String },
     Typing { is_typing: bool },
-    Skip,
     Ping,
 }
 
@@ -110,15 +104,13 @@ enum ClientEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerEvent {
     Presence { users: Vec<Profile>, online_count: usize },
-    Queued { position: usize, online_users: usize },
-    Matched {
+    ChatStarted {
         session_id: String,
-        common_interests: Vec<String>,
         peer: Profile,
     },
     Message { from: &'static str, text: String, ts: u64 },
     Typing { is_typing: bool },
-    StrangerLeft,
+    PeerLeft,
     SessionEnded,
     Error { code: String },
     Pong,
@@ -236,11 +228,11 @@ impl IntoResponse for ApiError {
 
 impl AppState {
     fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>, mongo: Option<Arc<MongoStore>>) -> Self {
-        let mut matchmaker = MatchmakerState::default();
-        matchmaker.restricted_ips = restricted_ips;
+        let mut chat_state = ChatState::default();
+        chat_state.restricted_ips = restricted_ips;
         Self {
             next_client_id: Arc::new(AtomicU64::new(1)),
-            inner: Arc::new(Mutex::new(matchmaker)),
+            inner: Arc::new(Mutex::new(chat_state)),
             allowed_origins: Arc::new(allowed_origins),
             secure_cookie: public_origin.starts_with("https://"),
             trust_proxy_headers,
@@ -284,7 +276,7 @@ impl MongoStore {
         Ok(())
     }
 
-    async fn load_sessions(&self, inner: &Mutex<MatchmakerState>) -> mongodb::error::Result<()> {
+    async fn load_sessions(&self, inner: &Mutex<ChatState>) -> mongodb::error::Result<()> {
         let mut cursor = self.sessions.find(doc! { "expires_at": { "$gt": DateTime::now() } }).await?;
         let mut records = Vec::new();
         while let Some(record) = cursor.try_next().await? { records.push(record); }
@@ -671,10 +663,9 @@ async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Resul
     guard.sessions.remove(&token_hash);
     let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == user_id).then_some(*id)).collect::<Vec<_>>();
     for client_id in client_ids {
-        guard.waiting.retain(|waiting_id| *waiting_id != client_id);
         if let Some(peer_id) = guard.pairs.remove(&client_id) {
             guard.pairs.remove(&peer_id);
-            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
+            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
         }
         send_event(&mut guard, client_id, ServerEvent::SessionEnded);
         guard.clients.remove(&client_id);
@@ -702,7 +693,7 @@ async fn list_users(
         if query.gender.as_deref().is_some_and(|gender| !profile.gender.eq_ignore_ascii_case(gender)) { continue; }
         profile.online = guard.clients.values().any(|client| client.user_id == user_id);
         profile.busy = guard.clients.iter().any(|(client_id, client)| client.user_id == user_id && guard.pairs.contains_key(client_id));
-        profile.waiting = guard.waiting.iter().any(|client_id| guard.clients.get(client_id).is_some_and(|client| client.user_id == user_id));
+        profile.waiting = false;
         users.push(profile);
     }
     users.sort_by(|left, right| right.online.cmp(&left.online).then_with(|| left.username.cmp(&right.username)));
@@ -836,8 +827,7 @@ async fn create_report(
         guard.restricted_ips.insert(target_ip_hash, unix_now().saturating_add(24 * 60 * 60));
         let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == target_id).then_some(*id)).collect::<Vec<_>>();
         for client_id in client_ids {
-            guard.waiting.retain(|waiting| *waiting != client_id);
-            if let Some(peer_id) = guard.pairs.remove(&client_id) { guard.pairs.remove(&peer_id); send_event(&mut guard, peer_id, ServerEvent::StrangerLeft); }
+            if let Some(peer_id) = guard.pairs.remove(&client_id) { guard.pairs.remove(&peer_id); send_event(&mut guard, peer_id, ServerEvent::PeerLeft); }
             send_event(&mut guard, client_id, ServerEvent::SessionEnded);
             guard.clients.remove(&client_id);
         }
@@ -883,8 +873,8 @@ async fn update_block(state: AppState, headers: HeaderMap, target_id: UserId, bl
         for (client_id, peer_id) in pair_ids {
             guard.pairs.remove(&client_id);
             guard.pairs.remove(&peer_id);
-            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
-            send_event(&mut guard, client_id, ServerEvent::StrangerLeft);
+            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
+            send_event(&mut guard, client_id, ServerEvent::PeerLeft);
         }
     }
     broadcast_presence(&mut guard);
@@ -954,7 +944,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
         let valid_session = guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now());
         if valid_session {
             if let Some(session) = guard.sessions.get_mut(&session_hash) { session.last_seen = Instant::now(); }
-            guard.clients.insert(client_id, ClientEntry { tx, user_id, session_hash: session_hash.clone(), interests: Vec::new() });
+            guard.clients.insert(client_id, ClientEntry { tx, user_id, session_hash: session_hash.clone() });
             broadcast_presence(&mut guard);
         }
         valid_session
@@ -1001,19 +991,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
 
 async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &AppState) {
     match event {
-        ClientEvent::FindMatch { interests, target_user_id } => {
-            if !allow_client_event(client_id, "find", 5, Duration::from_secs(60), state).await { return; }
+        ClientEvent::StartChat { target_user_id } => {
+            if !allow_client_event(client_id, "start_chat", 5, Duration::from_secs(60), state).await { return; }
             unpair_client(client_id, state, true).await;
-            enqueue_or_match(client_id, sanitize_interests(interests), target_user_id, state).await;
-        }
-        ClientEvent::Skip => {
-            if !allow_client_event(client_id, "skip", 3, Duration::from_secs(30), state).await { return; }
-            let interests = {
-                let guard = state.inner.lock().await;
-                guard.clients.get(&client_id).map(|client| client.interests.clone()).unwrap_or_default()
-            };
-            unpair_client(client_id, state, true).await;
-            enqueue_or_match(client_id, interests, None, state).await;
+            start_direct_chat(client_id, target_user_id, state).await;
         }
         ClientEvent::Message { text } => {
             let trimmed = text.trim();
@@ -1057,7 +1038,7 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             }
             let mut guard = state.inner.lock().await;
             if guard.pairs.get(&client_id) == Some(&prepared.0) {
-                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "stranger", text: trimmed.to_string(), ts: unix_now() });
+                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "peer", text: trimmed.to_string(), ts: unix_now() });
             }
         }
         ClientEvent::Typing { is_typing } => {
@@ -1083,34 +1064,31 @@ async fn allow_client_event(client_id: ClientId, event: &str, limit: usize, wind
     allowed
 }
 
-fn send_event(state: &mut MatchmakerState, client_id: ClientId, event: ServerEvent) {
+fn send_event(state: &mut ChatState, client_id: ClientId, event: ServerEvent) {
     let failed = state.clients.get(&client_id).is_some_and(|client| client.tx.try_send(event).is_err());
     if !failed { return; }
 
-    state.waiting.retain(|waiting_id| *waiting_id != client_id);
     state.clients.remove(&client_id);
     if let Some(peer_id) = state.pairs.remove(&client_id) {
         state.pairs.remove(&peer_id);
-        let peer_failed = state.clients.get(&peer_id).is_some_and(|peer| peer.tx.try_send(ServerEvent::StrangerLeft).is_err());
+        let peer_failed = state.clients.get(&peer_id).is_some_and(|peer| peer.tx.try_send(ServerEvent::PeerLeft).is_err());
         if peer_failed {
-            state.waiting.retain(|waiting_id| *waiting_id != peer_id);
             state.clients.remove(&peer_id);
         }
     }
 }
 
-fn broadcast_presence(state: &mut MatchmakerState) {
+fn broadcast_presence(state: &mut ChatState) {
     let mut profiles = HashMap::new();
     for client in state.clients.values() {
         profiles.entry(client.user_id).or_insert_with(|| profile_for_user(state, client.user_id));
     }
     let busy_users = state.pairs.keys().filter_map(|client_id| state.clients.get(client_id).map(|client| client.user_id)).collect::<HashSet<_>>();
-    let waiting_users = state.waiting.iter().filter_map(|client_id| state.clients.get(client_id).map(|client| client.user_id)).collect::<HashSet<_>>();
     for (user_id, profile) in &mut profiles {
         if let Some(profile) = profile {
             profile.online = true;
             profile.busy = busy_users.contains(user_id);
-            profile.waiting = waiting_users.contains(user_id);
+            profile.waiting = false;
         }
     }
     let recipients = state.clients.iter().map(|(client_id, client)| (*client_id, client.user_id)).collect::<Vec<_>>();
@@ -1127,89 +1105,38 @@ fn broadcast_presence(state: &mut MatchmakerState) {
     for (recipient_id, event) in events { send_event(state, recipient_id, event); }
 }
 
-async fn enqueue_or_match(client_id: ClientId, interests: Vec<String>, target_user_id: Option<UserId>, state: &AppState) {
+async fn start_direct_chat(client_id: ClientId, target_user_id: UserId, state: &AppState) {
     let mut guard = state.inner.lock().await;
     let Some(client_user_id) = guard.clients.get(&client_id).map(|client| client.user_id) else { return };
-    if let Some(entry) = guard.clients.get_mut(&client_id) { entry.interests = interests.clone(); }
-    guard.waiting.retain(|waiting_id| *waiting_id != client_id);
-
-    if let Some(target_user_id) = target_user_id {
-        let target_client_id = guard.clients.iter().find_map(|(candidate_id, candidate)| {
-            (candidate.user_id == target_user_id && *candidate_id != client_id && !guard.pairs.contains_key(candidate_id)
-                && !guard.blocks.contains(&(client_user_id, target_user_id))
-                && !guard.blocks.contains(&(target_user_id, client_user_id)))
-                .then_some(*candidate_id)
-        });
-        if let Some(peer_id) = target_client_id {
-            guard.waiting.retain(|waiting_id| *waiting_id != peer_id);
-            let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
-            let Some(peer_profile) = profile_for_user(&guard, peer_user_id) else { return };
-            let Some(client_profile) = profile_for_user(&guard, client_user_id) else { return };
-            guard.pairs.insert(client_id, peer_id);
-            guard.pairs.insert(peer_id, client_id);
-            let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
-            send_event(&mut guard, client_id, ServerEvent::Matched { session_id: session_id.clone(), common_interests: Vec::new(), peer: peer_profile });
-            if guard.pairs.contains_key(&peer_id) {
-                send_event(&mut guard, peer_id, ServerEvent::Matched { session_id, common_interests: Vec::new(), peer: client_profile });
-            }
-            broadcast_presence(&mut guard);
-            return;
-        }
-    }
-
-    let mut fallback_idx = None;
-    let mut overlap_idx = None;
-    let mut target_idx = None;
-    for (idx, candidate_id) in guard.waiting.iter().enumerate() {
-        let Some(candidate) = guard.clients.get(candidate_id) else { continue };
-        if candidate.user_id == client_user_id
-            || guard.blocks.contains(&(client_user_id, candidate.user_id))
-            || guard.blocks.contains(&(candidate.user_id, client_user_id)) { continue; }
-        if target_user_id == Some(candidate.user_id) { target_idx = Some(idx); break; }
-        if fallback_idx.is_none() { fallback_idx = Some(idx); }
-        if !interests.is_empty() && candidate.interests.iter().any(|tag| interests.iter().any(|interest| tag.eq_ignore_ascii_case(interest))) {
-            overlap_idx = Some(idx);
-            break;
-        }
-    }
-
-    let chosen_idx = target_idx.or(overlap_idx).or_else(|| if target_user_id.is_none() { fallback_idx } else { None });
-    if let Some(idx) = chosen_idx {
-        if let Some(peer_id) = guard.waiting.remove(idx) {
-            let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
-            let Some(peer_profile) = profile_for_user(&guard, peer_user_id) else { return };
-            let Some(client_profile) = profile_for_user(&guard, client_user_id) else { return };
-            guard.pairs.insert(client_id, peer_id);
-            guard.pairs.insert(peer_id, client_id);
-            let peer_interests = guard.clients.get(&peer_id).map(|peer| peer.interests.clone()).unwrap_or_default();
-            let common = interests.iter().filter(|interest| peer_interests.iter().any(|tag| tag.eq_ignore_ascii_case(interest))).cloned().collect::<Vec<_>>();
-            let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
-            send_event(&mut guard, client_id, ServerEvent::Matched { session_id: session_id.clone(), common_interests: common.clone(), peer: peer_profile });
-            if guard.pairs.contains_key(&peer_id) {
-                send_event(&mut guard, peer_id, ServerEvent::Matched { session_id, common_interests: common, peer: client_profile });
-            }
-            broadcast_presence(&mut guard);
-            return;
-        }
-    }
-    if target_user_id.is_some() {
+    if target_user_id == client_user_id || guard.blocks.contains(&(client_user_id, target_user_id)) || guard.blocks.contains(&(target_user_id, client_user_id)) {
         send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
         return;
     }
-    guard.waiting.push_back(client_id);
-    let position = guard.waiting.len();
-    let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>().len();
-    send_event(&mut guard, client_id, ServerEvent::Queued { position, online_users });
+    let target_client_id = guard.clients.iter().find_map(|(candidate_id, candidate)| {
+        (candidate.user_id == target_user_id && *candidate_id != client_id && !guard.pairs.contains_key(candidate_id)).then_some(*candidate_id)
+    });
+    let Some(peer_id) = target_client_id else {
+        send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
+        return;
+    };
+    let Some(peer_profile) = profile_for_user(&guard, target_user_id) else { return };
+    let Some(client_profile) = profile_for_user(&guard, client_user_id) else { return };
+    guard.pairs.insert(client_id, peer_id);
+    guard.pairs.insert(peer_id, client_id);
+    let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
+    send_event(&mut guard, client_id, ServerEvent::ChatStarted { session_id: session_id.clone(), peer: peer_profile });
+    if guard.pairs.contains_key(&peer_id) {
+        send_event(&mut guard, peer_id, ServerEvent::ChatStarted { session_id, peer: client_profile });
+    }
     broadcast_presence(&mut guard);
 }
 
 async fn unpair_client(client_id: ClientId, state: &AppState, notify_peer: bool) {
     let mut guard = state.inner.lock().await;
-    guard.waiting.retain(|waiting_id| *waiting_id != client_id);
     if let Some(peer_id) = guard.pairs.remove(&client_id) {
         guard.pairs.remove(&peer_id);
         if notify_peer {
-            send_event(&mut guard, peer_id, ServerEvent::StrangerLeft);
+            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
         }
     }
 }
@@ -1359,7 +1286,7 @@ fn validate_username(raw: &str) -> Result<String, ApiError> {
     Ok(username)
 }
 
-fn consume_rate_limit(state: &mut MatchmakerState, key: &str, max_requests: usize, window: Duration) -> bool {
+fn consume_rate_limit(state: &mut ChatState, key: &str, max_requests: usize, window: Duration) -> bool {
     let now = Instant::now();
     let allowed = {
         let events = state.rate_windows.entry(key.to_string()).or_default();
@@ -1372,12 +1299,8 @@ fn consume_rate_limit(state: &mut MatchmakerState, key: &str, max_requests: usiz
     allowed
 }
 
-fn profile_for_user(state: &MatchmakerState, user_id: UserId) -> Option<Profile> {
+fn profile_for_user(state: &ChatState, user_id: UserId) -> Option<Profile> {
     state.sessions.values().find(|session| session.profile.id == user_id && session.expires_at > Instant::now()).map(|session| session.profile.clone())
-}
-
-fn sanitize_interests(interests: Vec<String>) -> Vec<String> {
-    interests.into_iter().take(8).map(|item| item.trim().chars().take(30).collect::<String>()).filter(|item| !item.is_empty()).collect()
 }
 
 fn unix_now() -> u64 {
@@ -1398,7 +1321,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, MatchmakerState};
+    use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, ChatState};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -1414,7 +1337,7 @@ mod tests {
 
     #[test]
     fn rate_limits_allow_only_the_configured_window_count() {
-        let mut state = MatchmakerState::default();
+        let mut state = ChatState::default();
         assert!(consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
         assert!(consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
         assert!(!consume_rate_limit(&mut state, "test", 2, Duration::from_secs(10)));
