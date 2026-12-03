@@ -115,16 +115,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .conversation-context { min-height: 39px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 5px 14px; color: var(--muted); background: var(--surface); font-size: 10px; text-align: center; }
 .context-lock { display: inline-flex; color: var(--accent); }
 .conversation-context button { padding: 0; border: 0; color: var(--accent); background: transparent; font-size: 10px; font-weight: 650; cursor: pointer; white-space: nowrap; }
-.msg-system { align-self: center; max-width: min(90%, 540px); max-height: 100px; overflow: hidden; margin: 5px 0 12px; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); background: var(--surface-raised); font-size: 10px; text-align: center; transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, padding 300ms ease, border-width 300ms ease, transform 240ms ease; }
-.conversation.has-user-message .msg-system.is-temporary { max-height: 0; margin-block: 0; padding-block: 0; border-width: 0; opacity: 0; transform: translateY(-5px); pointer-events: none; }
 .chat-body { width: min(100%, 820px); min-height: 0; flex: 1; display: flex; flex-direction: column; overflow-y: auto; margin: 0 auto; padding: 24px 44px 28px; }
 .day-divider { display: flex; align-items: center; gap: 12px; margin: 0 auto 23px; color: var(--muted); font-size: 9px; }
 .day-divider span { width: 32px; height: 1px; background: var(--line); }
-.chat-intro { align-self: center; display: flex; align-items: center; gap: 12px; max-height: 100px; overflow: hidden; margin: 4px 0 25px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface-raised); transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, padding 300ms ease, border-width 300ms ease, transform 240ms ease; }
-.conversation.has-user-message .chat-intro { max-height: 0; margin-block: 0; padding-block: 0; border-width: 0; opacity: 0; transform: translateY(-7px); pointer-events: none; }
-.chat-intro > div { display: flex; flex-direction: column; gap: 3px; }
-.chat-intro strong { font-size: 11px; }
-.chat-intro > div span { color: var(--muted); font-size: 10px; }
 .message-row { display: flex; align-items: flex-end; gap: 8px; margin: 5px 0; animation: message-in var(--base) ease both; }
 .message-mine { justify-content: flex-end; }
 .message-theirs { justify-content: flex-start; }

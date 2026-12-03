@@ -3,7 +3,7 @@ import emojiFlags from 'emoji-flags';
 import TurnstileWidget from './components/TurnstileWidget';
 
 type Gender = 'Male' | 'Female';
-type Message = { id: number; text: string; from: 'me' | 'them' | 'system'; time: string; read?: boolean; temporary?: boolean };
+type Message = { id: number; text: string; from: 'me' | 'them'; time: string; read?: boolean };
 type Person = {
   id: number; name: string; age: number; gender: Gender; country: string; countryCode: string;
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
@@ -179,7 +179,6 @@ export function App() {
       socket.onerror = () => {
         if (socketRef.current === socket && chatStatusRef.current !== 'idle') {
           setChatStatus('disconnected');
-          setChatMessages([{ id: Date.now(), text: 'The connection dropped. Reconnecting…', from: 'system', time: '', temporary: true }]);
         }
       };
       socket.onclose = () => {
@@ -320,7 +319,7 @@ export function App() {
       setChatPeer(person);
       setHasSentMessage(false);
       setChatStatus('disconnected');
-      setChatMessages([{ id: Date.now(), text: 'Previous messages are kept for up to 24 hours. This person is not currently in a live chat.', from: 'system', time: '' }]);
+      setChatMessages([]);
       void loadChatHistory(person.id);
       return;
     }
@@ -334,10 +333,8 @@ export function App() {
       const payload = await readApiJson<{ messages?: Array<{ id: number; text: string; from: 'me' | 'them'; ts: number }> }>(response);
       const history = (payload.messages ?? []).map((message) => ({ id: message.id, text: message.text, from: message.from, time: formatTimestamp(message.ts) } satisfies Message));
       setChatMessages((current) => {
-        const intro = current.filter((message) => message.from === 'system');
-        const live = current.filter((message) => message.from !== 'system');
-        const liveIds = new Set(live.map((message) => message.id));
-        return [...intro, ...history.filter((message) => !liveIds.has(message.id)), ...live];
+        const liveIds = new Set(current.map((message) => message.id));
+        return [...history.filter((message) => !liveIds.has(message.id)), ...current];
       });
     } catch {
       // History is optional; keep the live chat usable if it is unavailable.
@@ -390,7 +387,7 @@ export function App() {
         setStrangerTyping(false);
         setChatPeer(peer);
         setHasSentMessage(false);
-        setChatMessages([{ id: Date.now(), text: `You’re chatting with ${peer.name}. Say hello whenever you’re ready.`, from: 'system', time: '', temporary: true }]);
+        setChatMessages([]);
         void loadChatHistory(peer.id);
       } else if (data.type === 'message') {
         setStrangerTyping(false);
@@ -407,16 +404,14 @@ export function App() {
         setChatStatus('disconnected');
         setChatPeer(null);
         setStrangerTyping(false);
-        setChatMessages((current) => [...current, { id: Date.now(), text: 'The other person left the chat. Choose another person whenever you’re ready.', from: 'system', time: '' }]);
       } else if (data.type === 'session_ended') {
         socket.close();
         setSessionUser(null);
         setProfileOpen(true);
         setChatStatus('disconnected');
-        setChatMessages([{ id: Date.now(), text: 'Your session expired. Create a new session to continue.', from: 'system', time: '' }]);
+        setChatMessages([]);
       } else if (data.type === 'error') {
         setChatStatus('disconnected');
-        setChatMessages([{ id: Date.now(), text: data.code === 'user_unavailable' ? 'That person is no longer available for a live chat. Choose someone else.' : data.code === 'rate_limited' ? 'Please wait a moment before trying again.' : 'The chat could not continue. Try again.', from: 'system', time: '' }]);
       }
     } catch {
       setNotice('The chat server sent a message the app could not read.');
@@ -431,7 +426,7 @@ export function App() {
     setDraft('');
     setStrangerTyping(false);
     setChatPeer(directoryPeople.find((person) => person.id === targetUserId) ?? selectedPerson);
-    setChatMessages([{ id: Date.now(), text: 'Opening your selected chat…', from: 'system', time: '', temporary: true }]);
+    setChatMessages([]);
     setChatStatus('connecting');
     pendingTargetRef.current = targetUserId;
     const socket = socketRef.current;
@@ -439,10 +434,8 @@ export function App() {
       pendingTargetRef.current = undefined;
       socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
     } else if (socket?.readyState === WebSocket.CONNECTING) {
-      setChatMessages([{ id: Date.now(), text: 'Connecting to the chat server…', from: 'system', time: '', temporary: true }]);
     } else {
       setChatStatus('disconnected');
-      setChatMessages([{ id: Date.now(), text: 'Reconnecting to the chat server… Try again in a moment.', from: 'system', time: '', temporary: true }]);
     }
   }
 
@@ -567,8 +560,7 @@ export function App() {
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
         <div className="chat-body" aria-live="polite">
           <div className="day-divider"><span />Today<span /></div>
-          {directChatOpen && <div className="chat-intro"><Avatar person={activePerson} /><div><strong>Chat with {chatPeer?.name ?? activePerson.name}</strong><span>{activePerson.country} · Choose people directly from the users list</span></div></div>}
-          {activePerson.messages.map((message) => message.from === 'system' ? <div key={message.id} className={`msg-system${message.temporary ? ' is-temporary' : ''}`}>{message.text}</div> : <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
+          {activePerson.messages.map((message) => <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
             {message.from === 'them' && <Avatar person={activePerson} small />}
             <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && <span className={message.read ? 'message-read' : ''} aria-label={message.read ? 'Read' : 'Sent'}><Icon name="check" size={13} /></span>}</span></div>
           </div>)}
