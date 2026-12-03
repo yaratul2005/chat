@@ -1552,7 +1552,7 @@ async fn list_chat_messages(
     let hi = current.id.max(peer_id);
     let conversation_id = format!("{lo}:{hi}");
     let Some(_chat) = mongo.chat_history.find_one(doc! {
-        "_id": conversation_id,
+        "_id": &conversation_id,
         "participants": current.id as i64,
         "expires_at": { "$gt": DateTime::now() },
     }).await.map_err(|_| ApiError::storage_unavailable())? else {
@@ -2035,7 +2035,8 @@ fn encrypt_ip(ip: &str, key: &[u8; 32]) -> Option<String> {
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     let mut nonce = [0u8; 24];
     random_fill(&mut nonce).ok()?;
-    let encrypted = cipher.encrypt(XNonce::from_slice(&nonce), ip.as_bytes()).ok()?;
+    let nonce = XNonce::try_from(&nonce[..]).ok()?;
+    let encrypted = cipher.encrypt(&nonce, ip.as_bytes()).ok()?;
     let mut payload = nonce.to_vec();
     payload.extend(encrypted);
     Some(encode_hex(&payload))
@@ -2045,7 +2046,8 @@ fn decrypt_ip(value: &str, key: &[u8; 32]) -> Option<String> {
     let payload = decode_hex(value)?;
     if payload.len() <= 24 { return None; }
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
-    let plaintext = cipher.decrypt(XNonce::from_slice(&payload[..24]), &payload[24..]).ok()?;
+    let nonce = XNonce::try_from(&payload[..24]).ok()?;
+    let plaintext = cipher.decrypt(&nonce, &payload[24..]).ok()?;
     String::from_utf8(plaintext).ok()
 }
 
