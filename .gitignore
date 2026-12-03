@@ -19,5 +19,6 @@ backend/target/
 Thumbs.db
 *.log
 moderation-reports.jsonl
+**/chat-history/
 .vscode/
 .idea/

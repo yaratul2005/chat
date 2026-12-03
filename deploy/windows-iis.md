@@ -44,19 +44,22 @@ npm ci
 npm run build
 cd ..\backend
 New-Item -ItemType Directory -Force C:\website\data | Out-Null
+New-Item -ItemType Directory -Force C:\website\data\chat-history | Out-Null
 $env:PORT = "8080"
 $env:BIND_ADDR = "127.0.0.1"
 $env:STATIC_DIR = "C:\website\frontend\dist"
 $env:PUBLIC_ORIGIN = "https://strangerchat.help"
 $env:TRUST_CLOUDFLARE_HEADERS = "true"
 $env:REPORTS_PATH = "C:\website\data\moderation-reports.jsonl"
+$env:CHAT_HISTORY_DIR = "C:\website\data\chat-history"
+$env:ADMIN_IP_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('ADMIN_IP_ENCRYPTION_KEY', 'Machine')
 if (-not $env:MONGODB_URI) { $env:MONGODB_URI = "mongodb://127.0.0.1:27017" }
 if (-not $env:MONGODB_DATABASE) { $env:MONGODB_DATABASE = "strangerchat" }
 cargo build --locked --release
 .\target\release\strangerchat-backend.exe
 ```
 
-Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and expire after 29 days without activity. A separate HttpOnly `sc_browser` cookie is hashed for browser-level signup limits. Each username is unique to one session; expired or ended sessions release their username. Authenticated directory requests include offline profiles until their session expires. MongoDB stores hashed IP identifiers for network-level limits; raw IP addresses and browser fingerprints are not stored. The app allows up to 3 new sessions per browser cookie and 5 per IP per UTC day. Chat messages are stored for up to 24 hours after the latest message, with a maximum of 200 messages per pair; MongoDB TTL indexes remove expired records.
+Sessions are stored with only the SHA-256 hash of the `sc_session` cookie and expire after 29 days without activity. A separate HttpOnly `sc_browser` cookie is hashed for browser-level signup limits. Each username is unique to one session; expired or ended sessions release their username. Authenticated directory requests include offline profiles until their session expires. MongoDB stores hashed IP identifiers for network-level limits; raw IP addresses and browser fingerprints are not stored. The app allows up to 3 new sessions per browser cookie and 5 per IP per UTC day. Chat messages are stored in `C:\website\data\chat-history` as one JSONL file per conversation, not in MongoDB. A new message resets the conversation's 24-hour inactivity timer; a background cleanup removes expired files, with a maximum of 200 messages retained per conversation. MongoDB keeps only participant/profile metadata and the last-activity expiry for inbox restoration. On startup, existing MongoDB message arrays are migrated to files and unset from their documents. Keep this directory persistent, restrict NTFS access to the backend service identity and administrators, and include it in encrypted backups. The current in-process locking assumes one backend instance using this directory.
 
 For boot startup, schedule `C:\website\deploy\start-strangerchat.ps1` in Task Scheduler (At startup; run whether the user is logged on or not; restart the task after failure). The script binds only to loopback and writes reports under `C:\website\data`.
 

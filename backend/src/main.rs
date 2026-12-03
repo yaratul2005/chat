@@ -43,6 +43,8 @@ struct AppState {
     trust_proxy_headers: bool,
     public_hostname: String,
     reports_path: Arc<PathBuf>,
+    chat_history_dir: Arc<PathBuf>,
+    chat_history_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     mongo: Option<Arc<MongoStore>>,
     admin_username: Option<String>,
     admin_password_hash: Option<String>,
@@ -175,6 +177,14 @@ struct ChatHistoryMessage {
     text: String,
     from: &'static str,
     ts: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredChatMessage {
+    id: u64,
+    sender_id: u64,
+    text: String,
+    created_at_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -325,7 +335,7 @@ impl IntoResponse for ApiError {
 }
 
 impl AppState {
-    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>, mongo: Option<Arc<MongoStore>>) -> Self {
+    fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, chat_history_dir: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>, mongo: Option<Arc<MongoStore>>) -> Self {
         let mut chat_state = ChatState::default();
         chat_state.restricted_ips = restricted_ips;
         let public_hostname = public_origin.split_once("://").map(|(_, host)| host).unwrap_or(&public_origin)
@@ -338,6 +348,8 @@ impl AppState {
             trust_proxy_headers,
             public_hostname,
             reports_path: Arc::new(reports_path),
+            chat_history_dir: Arc::new(chat_history_dir),
+            chat_history_locks: Arc::new(Mutex::new(HashMap::new())),
             mongo,
             admin_username: std::env::var("ADMIN_USERNAME").ok().filter(|value| !value.trim().is_empty()),
             admin_password_hash: std::env::var("ADMIN_PASSWORD_HASH").ok().filter(|value| !value.trim().is_empty()),
@@ -346,6 +358,32 @@ impl AppState {
             ip_encryption_key: std::env::var("ADMIN_IP_ENCRYPTION_KEY").ok().and_then(|value| decode_hex(&value)).and_then(|bytes| bytes.try_into().ok()),
             http_client: reqwest::Client::new(),
         }
+    }
+
+    async fn store_chat_message(&self, sender: &Profile, recipient: &Profile, message_id: u64, text: &str) -> Result<(), String> {
+        let lo = sender.id.min(recipient.id);
+        let hi = sender.id.max(recipient.id);
+        let conversation_id = format!("{lo}:{hi}");
+        let lock = self.chat_history_lock(&conversation_id).await;
+        let _conversation_guard = lock.lock().await;
+        expire_stale_chat_file(&self.chat_history_dir, &conversation_id).await?;
+        let message = StoredChatMessage { id: message_id, sender_id: sender.id, text: text.to_string(), created_at_ms: unix_now_millis().max(0) as u64 };
+        append_chat_message(&self.chat_history_dir, &conversation_id, &message).await?;
+        let Some(mongo) = self.mongo.as_ref() else {
+            remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await;
+            return Err("MongoDB metadata storage is unavailable".to_string());
+        };
+        if let Err(error) = mongo.store_chat_metadata(sender, recipient).await {
+            remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn chat_history_lock(&self, conversation_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.chat_history_locks.lock().await;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(conversation_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 }
 
@@ -503,15 +541,7 @@ impl MongoStore {
         Ok(false)
     }
 
-    async fn store_chat_message(
-        &self,
-        sender: &Profile,
-        recipient: &Profile,
-        sender_identity: &Document,
-        recipient_identity: &Document,
-        message_id: u64,
-        text: &str,
-    ) -> Result<(), String> {
+    async fn store_chat_metadata(&self, sender: &Profile, recipient: &Profile) -> Result<(), String> {
         let lo = sender.id.min(recipient.id);
         let hi = sender.id.max(recipient.id);
         let conversation_id = format!("{lo}:{hi}");
@@ -521,24 +551,151 @@ impl MongoStore {
         ];
         let now = DateTime::now();
         let expires_at = DateTime::from_millis(now.timestamp_millis().saturating_add(24 * 60 * 60 * 1000));
-        let message = doc! {
-            "id": message_id as i64,
-            "sender_id": sender.id as i64,
-            "sender_identity": sender_identity.clone(),
-            "recipient_identity": recipient_identity.clone(),
-            "text": text,
-            "created_at": now,
-        };
         self.chat_history.update_one(
             doc! { "_id": conversation_id },
             doc! {
                 "$setOnInsert": { "participants": [lo as i64, hi as i64], "profiles": profiles.to_vec(), "created_at": now },
                 "$set": { "expires_at": expires_at, "last_activity_at": now },
-                "$push": { "messages": { "$each": [message], "$slice": -200 } },
             },
         ).upsert(true).await.map_err(|error| error.to_string())?;
         Ok(())
     }
+
+    async fn migrate_legacy_chat_messages(&self, history_dir: &PathBuf) -> Result<(), String> {
+        tokio::fs::create_dir_all(history_dir).await.map_err(|error| error.to_string())?;
+        let mut cursor = self.chat_history.find(doc! { "messages": { "$exists": true } }).await.map_err(|error| error.to_string())?;
+        while let Some(chat) = cursor.try_next().await.map_err(|error| error.to_string())? {
+            let Some(conversation_id) = chat.get_str("_id").ok().map(str::to_string) else { continue };
+            let Some(messages) = chat.get_array("messages").ok() else { continue };
+            let expired = chat.get_datetime("expires_at").is_ok_and(|expiry| expiry.timestamp_millis() <= unix_now_millis());
+            if expired {
+                if let Some(path) = chat_file_path(history_dir, &conversation_id) { let _ = tokio::fs::remove_file(path).await; }
+                self.chat_history.delete_one(doc! { "_id": conversation_id }).await.map_err(|error| error.to_string())?;
+                continue;
+            }
+            let mut stored = messages.iter().filter_map(|value| {
+                let message = value.as_document()?;
+                Some(StoredChatMessage {
+                    id: message.get_i64("id").ok()? as u64,
+                    sender_id: message.get_i64("sender_id").ok()? as u64,
+                    text: message.get_str("text").ok()?.to_string(),
+                    created_at_ms: message.get_datetime("created_at").ok()?.timestamp_millis().max(0) as u64,
+                })
+            }).collect::<Vec<_>>();
+            if stored.len() > 200 { let excess = stored.len() - 200; stored.drain(..excess); }
+            write_chat_history_file(history_dir, &conversation_id, &stored).await?;
+            self.chat_history.update_one(doc! { "_id": conversation_id }, doc! {
+                "$unset": { "messages": "" },
+                "$set": { "history_storage": "file" },
+            }).await.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn chat_file_path(history_dir: &PathBuf, conversation_id: &str) -> Option<PathBuf> {
+    let (left, right) = conversation_id.split_once(':')?;
+    let left_id = left.parse::<u64>().ok()?;
+    let right_id = right.parse::<u64>().ok()?;
+    if left_id >= right_id { return None; }
+    Some(history_dir.join(format!("{left_id}_{right_id}.jsonl")))
+}
+
+async fn read_chat_history_file(path: &PathBuf) -> Result<Vec<StoredChatMessage>, String> {
+    let contents = match tokio::fs::read_to_string(path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(contents.lines().filter_map(|line| serde_json::from_str::<StoredChatMessage>(line).ok()).collect())
+}
+
+async fn write_chat_history_file(history_dir: &PathBuf, conversation_id: &str, messages: &[StoredChatMessage]) -> Result<(), String> {
+    let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
+    tokio::fs::create_dir_all(history_dir).await.map_err(|error| error.to_string())?;
+    let temp_path = path.with_extension("jsonl.tmp");
+    let mut contents = Vec::new();
+    for message in messages {
+        serde_json::to_writer(&mut contents, message).map_err(|error| error.to_string())?;
+        contents.push(b'\n');
+    }
+    tokio::fs::write(&temp_path, contents).await.map_err(|error| error.to_string())?;
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    tokio::fs::rename(&temp_path, &path).await.map_err(|error| error.to_string())
+}
+
+async fn append_chat_message(history_dir: &PathBuf, conversation_id: &str, message: &StoredChatMessage) -> Result<(), String> {
+    let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
+    tokio::fs::create_dir_all(history_dir).await.map_err(|error| error.to_string())?;
+    let mut messages = read_chat_history_file(&path).await?;
+    if messages.len() < 200 {
+        let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await.map_err(|error| error.to_string())?;
+        let mut encoded = serde_json::to_vec(message).map_err(|error| error.to_string())?;
+        encoded.push(b'\n');
+        file.write_all(&encoded).await.map_err(|error| error.to_string())?;
+        file.flush().await.map_err(|error| error.to_string())?;
+    } else {
+        messages.push(message.clone());
+        let excess = messages.len() - 200;
+        messages.drain(..excess);
+        write_chat_history_file(history_dir, conversation_id, &messages).await?;
+    }
+    Ok(())
+}
+
+async fn remove_chat_message(history_dir: &PathBuf, conversation_id: &str, message_id: u64) {
+    let Some(path) = chat_file_path(history_dir, conversation_id) else { return };
+    let Ok(mut messages) = read_chat_history_file(&path).await else { return };
+    messages.retain(|message| message.id != message_id);
+    if messages.is_empty() { let _ = tokio::fs::remove_file(path).await; }
+    else { let _ = write_chat_history_file(history_dir, conversation_id, &messages).await; }
+}
+
+async fn expire_stale_chat_file(history_dir: &PathBuf, conversation_id: &str) -> Result<(), String> {
+    let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
+    let messages = read_chat_history_file(&path).await?;
+    let stale = messages.last().map_or(false, |message| {
+        (unix_now_millis().max(0) as u64).saturating_sub(message.created_at_ms) >= 24 * 60 * 60 * 1000
+    });
+    if stale {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+async fn cleanup_chat_history_files(history_dir: &PathBuf, locks: Option<&Mutex<HashMap<String, Arc<Mutex<()>>>>>) -> Result<(), String> {
+    let mut entries = tokio::fs::read_dir(history_dir).await.map_err(|error| error.to_string())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
+        if entry.path().extension().map_or(true, |extension| extension != "jsonl") { continue; }
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = filename.strip_suffix(".jsonl") else { continue };
+        let Some((left, right)) = stem.split_once('_') else { continue };
+        if left.parse::<u64>().is_err() || right.parse::<u64>().is_err() { continue; }
+        let conversation_id = format!("{left}:{right}");
+        let lock = if let Some(locks) = locks {
+            let mut lock_map = locks.lock().await;
+            lock_map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Some(lock_map.entry(conversation_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone())
+        } else { None };
+        let _history_guard = match lock.as_ref() { Some(lock) => Some(lock.lock().await), None => None };
+        let path = entry.path();
+        let messages = read_chat_history_file(&path).await?;
+        let stale = messages.last().map_or(true, |message| {
+            (unix_now_millis().max(0) as u64).saturating_sub(message.created_at_ms) >= 24 * 60 * 60 * 1000
+        });
+        if stale {
+            tokio::fs::remove_file(&path).await.map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -582,6 +739,9 @@ async fn main() {
     let reports_path = std::env::var_os("REPORTS_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("moderation-reports.jsonl"));
+    let chat_history_dir = std::env::var_os("CHAT_HISTORY_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        reports_path.parent().unwrap_or_else(|| std::path::Path::new("data")).join("chat-history")
+    });
     let trust_proxy_headers = std::env::var("TRUST_CLOUDFLARE_HEADERS").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     if !trust_proxy_headers && !cfg!(debug_assertions) {
         eprintln!("warning: TRUST_CLOUDFLARE_HEADERS is disabled; rate limits use the direct peer address. Behind IIS/ARR this may be shared by all visitors.");
@@ -601,6 +761,14 @@ async fn main() {
         eprintln!("failed to migrate legacy moderation reports: {error}");
         std::process::exit(1);
     }
+    if let Err(error) = mongo.migrate_legacy_chat_messages(&chat_history_dir).await {
+        eprintln!("failed to migrate chat messages from MongoDB to file storage: {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = cleanup_chat_history_files(&chat_history_dir, None).await {
+        eprintln!("failed to clean expired chat-history files: {error}");
+        std::process::exit(1);
+    }
     let restricted_ips = match load_restricted_ips(&reports_path).await {
         Ok(restricted_ips) => restricted_ips,
         Err(error) => {
@@ -608,7 +776,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, trust_proxy_headers, restricted_ips, Some(mongo.clone()));
+    let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, chat_history_dir.clone(), trust_proxy_headers, restricted_ips, Some(mongo.clone()));
     if let Err(error) = mongo.load_sessions(&state.inner).await {
         eprintln!("failed to restore active sessions from MongoDB: {error}");
         std::process::exit(1);
@@ -625,6 +793,15 @@ async fn main() {
     if state.ip_encryption_key.is_none() {
         eprintln!("warning: ADMIN_IP_ENCRYPTION_KEY is unset or invalid; CRM IP reveal is disabled and session IPs will not be stored in reversible form");
     }
+    let cleanup_dir = chat_history_dir.clone();
+    let cleanup_locks = state.chat_history_locks.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            if let Err(error) = cleanup_chat_history_files(&cleanup_dir, Some(cleanup_locks.as_ref())).await { eprintln!("chat-history cleanup failed: {error}"); }
+        }
+    });
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
     let home_file = format!("{static_dir}/Home/index.html");
@@ -1374,20 +1551,25 @@ async fn list_chat_messages(
     let lo = current.id.min(peer_id);
     let hi = current.id.max(peer_id);
     let conversation_id = format!("{lo}:{hi}");
-    let Some(chat) = mongo.chat_history.find_one(doc! {
+    let Some(_chat) = mongo.chat_history.find_one(doc! {
         "_id": conversation_id,
         "participants": current.id as i64,
         "expires_at": { "$gt": DateTime::now() },
     }).await.map_err(|_| ApiError::storage_unavailable())? else {
+        let history_lock = state.chat_history_lock(&conversation_id).await;
+        let _history_guard = history_lock.lock().await;
+        if let Some(path) = chat_file_path(&state.chat_history_dir, &conversation_id) { let _ = tokio::fs::remove_file(path).await; }
         return Ok(Json(ChatHistoryResponse { messages: Vec::new() }));
     };
-    let messages = chat.get_array("messages").ok().into_iter().flatten().filter_map(|value| {
-        let message = value.as_document()?;
-        let id = message.get_i64("id").ok()? as u64;
-        let sender_id = message.get_i64("sender_id").ok()? as u64;
-        let text = message.get_str("text").ok()?.to_string();
-        let ts = message.get_datetime("created_at").ok()?.timestamp_millis().max(0) as u64 / 1000;
-        Some(ChatHistoryMessage { id, text, from: if sender_id == current.id { "me" } else { "them" }, ts })
+    let history_lock = state.chat_history_lock(&conversation_id).await;
+    let _history_guard = history_lock.lock().await;
+    let path = chat_file_path(&state.chat_history_dir, &conversation_id).ok_or_else(ApiError::storage_unavailable)?;
+    let stored_messages = read_chat_history_file(&path).await.map_err(|_| ApiError::storage_unavailable())?;
+    let messages = stored_messages.into_iter().map(|message| ChatHistoryMessage {
+        id: message.id,
+        text: message.text,
+        from: if message.sender_id == current.id { "me" } else { "them" },
+        ts: message.created_at_ms / 1000,
     }).collect();
     Ok(Json(ChatHistoryResponse { messages }))
 }
@@ -1641,28 +1823,13 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                 if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
                 let Some(sender) = profile_for_user(&guard, sender_id) else { return };
                 let Some(recipient) = profile_for_user(&guard, peer_user_id) else { return };
-                let peer_session_hash = guard.clients.get(&peer_id).map(|peer| peer.session_hash.clone());
-                let Some(peer_session_hash) = peer_session_hash else { return };
-                let Some(sender_session) = guard.sessions.get(&sender_session_hash) else { return };
-                let Some(peer_session) = guard.sessions.get(&peer_session_hash) else { return };
-                let sender_identity = doc! {
-                    "session_hash": sender_session_hash,
-                    "browser_hash": sender_session.browser_hash.as_str(),
-                    "ip_hash": sender_session.ip_hash.as_str(),
-                };
-                let recipient_identity = doc! {
-                    "session_hash": peer_session_hash,
-                    "browser_hash": peer_session.browser_hash.as_str(),
-                    "ip_hash": peer_session.ip_hash.as_str(),
-                };
-                (peer_id, sender, recipient, sender_identity, recipient_identity)
+                (peer_id, sender, recipient)
             };
             let message_id = match random_u64() {
                 Ok(id) => id & ((1u64 << 53) - 1),
                 Err(_) => return,
             };
-            let Some(mongo) = state.mongo.as_ref() else { return };
-            if mongo.store_chat_message(&prepared.1, &prepared.2, &prepared.3, &prepared.4, message_id, trimmed).await.is_err() {
+            if state.store_chat_message(&prepared.1, &prepared.2, message_id, trimmed).await.is_err() {
                 let mut guard = state.inner.lock().await;
                 send_event(&mut guard, client_id, ServerEvent::Error { code: "storage_unavailable".to_string() });
                 return;
@@ -2008,8 +2175,8 @@ mod tests {
     #[test]
     fn cloudflare_client_ip_is_used_only_when_proxy_headers_are_trusted() {
         let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-connecting-ip"), HeaderValue::from_static("203.0.113.10"))]);
-        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new(), None);
-        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new(), None);
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), PathBuf::new(), true, HashMap::new(), None);
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), PathBuf::new(), false, HashMap::new(), None);
         let trusted_ip = super::hash_token("203.0.113.10");
         let untrusted_ip = super::hash_token("127.0.0.1");
         assert_eq!(request_ip_hash("127.0.0.1".to_string(), &headers, &trusted), Some(trusted_ip));
@@ -2020,8 +2187,8 @@ mod tests {
     #[test]
     fn cloudflare_country_is_validated_and_requires_trust() {
         let headers = HeaderMap::from_iter([(HeaderName::from_static("cf-ipcountry"), HeaderValue::from_static("bd"))]);
-        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), true, HashMap::new(), None);
-        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), false, HashMap::new(), None);
+        let trusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), PathBuf::new(), true, HashMap::new(), None);
+        let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), PathBuf::new(), false, HashMap::new(), None);
         assert_eq!(request_country(&headers, &trusted), "BD");
         assert_eq!(request_country(&headers, &untrusted), "ZZ");
     }
