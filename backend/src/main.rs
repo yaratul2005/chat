@@ -4,7 +4,7 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Path, Query, State,
     },
     http::{
-        header::{COOKIE, ORIGIN, SET_COOKIE},
+        header::{CACHE_CONTROL, COOKIE, ORIGIN, SET_COOKIE},
         HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
+use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use getrandom::fill as random_fill;
 use futures_util::TryStreamExt;
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
@@ -47,6 +48,7 @@ struct AppState {
     admin_password_hash: Option<String>,
     turnstile_site_key: Option<String>,
     turnstile_secret_key: Option<String>,
+    ip_encryption_key: Option<[u8; 32]>,
     http_client: reqwest::Client,
 }
 
@@ -60,6 +62,7 @@ struct MongoStore {
     moderation_restrictions: Collection<Document>,
     admin_sessions: Collection<Document>,
     admin_audit: Collection<Document>,
+    ip_bans: Collection<Document>,
 }
 
 #[derive(Default)]
@@ -243,6 +246,15 @@ struct AdminUserRecord {
 }
 
 #[derive(Deserialize)]
+struct AdminIpBanRequest { ip: String, reason: String, duration_days: u16 }
+
+#[derive(Deserialize)]
+struct AdminIpRequest { ip: String }
+
+#[derive(Serialize)]
+struct AdminIpBanRecord { ip: String, reason: String, expires_at: Option<u64>, created_by: String }
+
+#[derive(Deserialize)]
 struct AdminLoginRequest {
     username: String,
     password: String,
@@ -331,6 +343,7 @@ impl AppState {
             admin_password_hash: std::env::var("ADMIN_PASSWORD_HASH").ok().filter(|value| !value.trim().is_empty()),
             turnstile_site_key: std::env::var("TURNSTILE_SITE_KEY").ok().filter(|value| !value.trim().is_empty()),
             turnstile_secret_key: std::env::var("TURNSTILE_SECRET_KEY").ok().filter(|value| !value.trim().is_empty()),
+            ip_encryption_key: std::env::var("ADMIN_IP_ENCRYPTION_KEY").ok().and_then(|value| decode_hex(&value)).and_then(|bytes| bytes.try_into().ok()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -346,6 +359,7 @@ impl MongoStore {
             moderation_restrictions: database.collection("moderation_restrictions"),
             admin_sessions: database.collection("admin_sessions"),
             admin_audit: database.collection("admin_audit"),
+            ip_bans: database.collection("ip_bans"),
             database,
         }
     }
@@ -379,6 +393,10 @@ impl MongoStore {
         self.database.run_command(doc! {
             "createIndexes": "admin_audit",
             "indexes": [{ "key": { "created_at": -1 }, "name": "admin_audit_created" }]
+        }).await?;
+        self.database.run_command(doc! {
+            "createIndexes": "ip_bans",
+            "indexes": [{ "key": { "expires_at": 1 }, "name": "ip_bans_expiry_ttl", "expireAfterSeconds": 0 }]
         }).await?;
         Ok(())
     }
@@ -421,7 +439,16 @@ impl MongoStore {
         while let Some(record) = reports.try_next().await? {
             if let Ok(user_id) = record.get_i64("target_id") { restricted.insert(user_id as UserId); }
         }
+        let mut banned_ips = HashMap::new();
+        let mut cursor = self.ip_bans.find(doc! {}).await?;
+        let now = unix_now();
+        while let Some(record) = cursor.try_next().await? {
+            let Some(hash) = record.get_str("_id").ok().map(str::to_string) else { continue };
+            let expires = record.get_datetime("expires_at").ok().map(|value| (value.timestamp_millis().max(0) as u64) / 1000).unwrap_or(u64::MAX);
+            if expires > now { banned_ips.insert(hash, expires); }
+        }
         inner.lock().await.restricted_users.extend(restricted);
+        inner.lock().await.restricted_ips.extend(banned_ips);
         Ok(())
     }
 
@@ -595,6 +622,9 @@ async fn main() {
     } else if PasswordHash::new(state.admin_password_hash.as_deref().unwrap_or_default()).is_err() {
         eprintln!("admin portal is disabled because ADMIN_PASSWORD_HASH is not a valid Argon2 PHC hash");
     }
+    if state.ip_encryption_key.is_none() {
+        eprintln!("warning: ADMIN_IP_ENCRYPTION_KEY is unset or invalid; CRM IP reveal is disabled and session IPs will not be stored in reversible form");
+    }
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
     let home_file = format!("{static_dir}/Home/index.html");
@@ -629,7 +659,9 @@ async fn main() {
         .route("/api/v1/admin/session", get(admin_session).delete(admin_logout))
         .route("/api/v1/admin/overview", get(admin_overview))
         .route("/api/v1/admin/users", get(admin_users))
+        .route("/api/v1/admin/users/{user_id}/ip", get(admin_user_ip))
         .route("/api/v1/admin/users/{user_id}/restriction", put(admin_restrict_user).delete(admin_release_user))
+        .route("/api/v1/admin/ip-bans", get(admin_ip_bans).post(admin_create_ip_ban).delete(admin_release_ip_ban))
         .route("/api/v1/admin/reports", get(admin_reports))
         .route("/api/v1/admin/reports/{report_id}", put(admin_update_report))
         .route("/api/v1/admin/audit", get(admin_audit_log))
@@ -826,6 +858,101 @@ async fn admin_users(State(state): State<AppState>, headers: HeaderMap, Query(qu
     Ok(Json(json!({ "users": users })))
 }
 
+async fn admin_user_ip(State(state): State<AppState>, headers: HeaderMap, Path(user_id): Path<UserId>) -> Result<Response, ApiError> {
+    let username = require_admin(&headers, &state).await?;
+    if !state.trust_proxy_headers { return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "trusted_ip_unavailable", "Enable trusted Cloudflare client IP headers before reviewing IP addresses.")); }
+    let key = state.ip_encryption_key.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ip_review_unavailable", "Set ADMIN_IP_ENCRYPTION_KEY on the backend to enable protected IP review."))?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let record = mongo.sessions.find_one(doc! { "profile.id": user_id as i64, "expires_at": { "$gt": DateTime::now() } })
+        .sort(doc! { "last_seen_at": -1 }).await.map_err(|_| ApiError::storage_unavailable())?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "user_not_found", "No active session record was found for this profile."))?;
+    let encrypted = record.get_str("ip_ciphertext").map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "ip_unavailable", "This session predates protected IP capture or has no stored address."))?;
+    let ip = decrypt_ip(encrypted, key).ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ip_decryption_failed", "The stored IP could not be decrypted with the configured key."))?;
+    let ip_hash = record.get_str("ip_hash").unwrap_or_default();
+    let banned = mongo.ip_bans.find_one(doc! { "_id": ip_hash, "$or": [{ "expires_at": { "$exists": false } }, { "expires_at": { "$gt": DateTime::now() } }] })
+        .await.map_err(|_| ApiError::storage_unavailable())?.is_some();
+    write_admin_audit(mongo, &username, "user_ip_viewed", "user", &user_id.to_string(), None).await?;
+    let mut response = Json(json!({ "ip": ip, "banned": banned })).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
+async fn admin_create_ip_ban(State(state): State<AppState>, headers: HeaderMap, Json(input): Json<AdminIpBanRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    if !state.trust_proxy_headers { return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "trusted_ip_unavailable", "Enable trusted Cloudflare client IP headers before managing IP bans.")); }
+    let key = state.ip_encryption_key.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ip_review_unavailable", "Set ADMIN_IP_ENCRYPTION_KEY to manage and list IP bans."))?;
+    let ip = input.ip.trim().parse::<std::net::IpAddr>().map_err(|_| ApiError::bad_request("invalid_ip", "Enter a valid IPv4 or IPv6 address."))?.to_string();
+    let reason = input.reason.trim().chars().take(250).collect::<String>();
+    if reason.len() < 3 { return Err(ApiError::bad_request("invalid_reason", "Add a short reason for the IP ban.")); }
+    if ![0, 1, 7, 30, 90, 365].contains(&input.duration_days) { return Err(ApiError::bad_request("invalid_duration", "Choose a listed IP ban duration.")); }
+    let ip_hash = hash_token(&ip);
+    let expires_at = if input.duration_days == 0 { None } else { Some(unix_now().saturating_add(u64::from(input.duration_days) * 86_400)) };
+    let mut ban_fields = doc! {
+        "reason": reason.as_str(), "created_at": unix_now() as i64, "created_by": username.as_str(),
+        "ip_ciphertext": encrypt_ip(&ip, key).ok_or_else(ApiError::storage_unavailable)?,
+    };
+    if let Some(expires_at) = expires_at {
+        ban_fields.insert("expires_at", DateTime::from_millis((expires_at.saturating_mul(1000)) as i64));
+    }
+    let mut update = doc! { "$set": ban_fields };
+    if expires_at.is_none() { update.insert("$unset", doc! { "expires_at": "" }); }
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.ip_bans.update_one(doc! { "_id": &ip_hash }, update).upsert(true).await.map_err(|_| ApiError::storage_unavailable())?;
+    {
+        let mut guard = state.inner.lock().await;
+        guard.restricted_ips.insert(ip_hash.clone(), expires_at.unwrap_or(u64::MAX));
+        let session_hashes = guard.sessions.iter().filter_map(|(hash, session)| (session.ip_hash == ip_hash).then_some(hash.clone())).collect::<HashSet<_>>();
+        guard.sessions.retain(|hash, _| !session_hashes.contains(hash));
+        let client_ids = guard.clients.iter().filter_map(|(client_id, client)| session_hashes.contains(&client.session_hash).then_some(*client_id)).collect::<Vec<_>>();
+        for client_id in client_ids {
+            if let Some(peer_id) = guard.pairs.remove(&client_id) { guard.pairs.remove(&peer_id); send_event(&mut guard, peer_id, ServerEvent::PeerLeft); }
+            send_event(&mut guard, client_id, ServerEvent::SessionEnded);
+            guard.clients.remove(&client_id);
+        }
+        broadcast_presence(&mut guard);
+    }
+    mongo.sessions.delete_many(doc! { "ip_hash": &ip_hash }).await.map_err(|_| ApiError::storage_unavailable())?;
+    write_admin_audit(mongo, &username, "ip_banned", "ip_hash", &ip_hash, Some(reason)).await?;
+    Ok(Json(json!({ "banned": true, "expires_at": expires_at })))
+}
+
+async fn admin_ip_bans(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let username = require_admin(&headers, &state).await?;
+    if !state.trust_proxy_headers { return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "trusted_ip_unavailable", "Enable trusted Cloudflare client IP headers before managing IP bans.")); }
+    let key = state.ip_encryption_key.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ip_review_unavailable", "Set ADMIN_IP_ENCRYPTION_KEY to manage and list IP bans."))?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let mut cursor = mongo.ip_bans.find(doc! {}).sort(doc! { "created_at": -1 }).limit(100).await.map_err(|_| ApiError::storage_unavailable())?;
+    let now = DateTime::now();
+    let mut bans = Vec::new();
+    while let Some(record) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
+        if record.get_datetime("expires_at").is_ok_and(|expiry| expiry <= &now) { continue; }
+        let Some(encrypted) = record.get_str("ip_ciphertext").ok() else { continue };
+        let Some(ip) = decrypt_ip(encrypted, key) else { continue };
+        let expires_at = record.get_datetime("expires_at").ok().map(|value| (value.timestamp_millis().max(0) as u64) / 1000);
+        bans.push(AdminIpBanRecord {
+            ip, reason: record.get_str("reason").unwrap_or("No reason recorded").to_string(),
+            expires_at, created_by: record.get_str("created_by").unwrap_or("unknown").to_string(),
+        });
+    }
+    write_admin_audit(mongo, &username, "ip_ban_list_viewed", "ip_bans", &bans.len().to_string(), None).await?;
+    let mut response = Json(json!({ "bans": bans })).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
+async fn admin_release_ip_ban(State(state): State<AppState>, headers: HeaderMap, Json(input): Json<AdminIpRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let username = require_admin(&headers, &state).await?;
+    let ip = input.ip.trim().parse::<std::net::IpAddr>().map_err(|_| ApiError::bad_request("invalid_ip", "Enter a valid IPv4 or IPv6 address."))?.to_string();
+    let ip_hash = hash_token(&ip);
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.ip_bans.delete_one(doc! { "_id": &ip_hash }).await.map_err(|_| ApiError::storage_unavailable())?;
+    state.inner.lock().await.restricted_ips.remove(&ip_hash);
+    write_admin_audit(mongo, &username, "ip_ban_released", "ip_hash", &ip_hash, None).await?;
+    Ok(Json(json!({ "banned": false })))
+}
+
 async fn admin_reports(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Result<Json<serde_json::Value>, ApiError> {
     require_admin(&headers, &state).await?;
     let status = query.get("status").map(String::as_str).unwrap_or("open");
@@ -983,8 +1110,9 @@ async fn create_session(
         _ => return Err(ApiError::bad_request("invalid_gender", "Choose Male or Female.")),
     };
 
-    let request_ip = request_ip_hash(address.ip().to_string(), &headers, &state)
+    let request_ip_address = request_ip_address(address.ip().to_string(), &headers, &state)
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "proxy_identity_unavailable", "The trusted proxy did not provide a client IP."))?;
+    let request_ip = hash_token(&request_ip_address);
     let requested_username = input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(validate_username).transpose()?;
     let existing_browser_token = browser_token_from_headers(&headers);
     let browser_token = if let Some(token) = existing_browser_token.as_deref() {
@@ -1034,10 +1162,12 @@ async fn create_session(
     let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
     let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
+    let ip_ciphertext = state.ip_encryption_key.as_ref().and_then(|key| encrypt_ip(&request_ip_address, key));
     if let Err(error) = mongo.sessions.insert_one(doc! {
         "_id": token_hash.as_str(),
         "profile": profile_document,
         "ip_hash": request_ip.as_str(),
+        "ip_ciphertext": ip_ciphertext,
         "browser_hash": browser_hash.as_str(),
         "created_at": DateTime::now(),
         "last_seen_at": DateTime::now(),
@@ -1721,13 +1851,44 @@ fn random_user_id() -> Result<u64, getrandom::Error> {
 }
 
 fn request_ip_hash(remote: String, headers: &HeaderMap, state: &AppState) -> Option<String> {
+    request_ip_address(remote, headers, state).map(|ip| hash_token(&ip))
+}
+
+fn request_ip_address(remote: String, headers: &HeaderMap, state: &AppState) -> Option<String> {
     let ip: &str = if state.trust_proxy_headers {
         headers.get("cf-connecting-ip").and_then(|value| value.to_str().ok())
             .filter(|value| value.parse::<std::net::IpAddr>().is_ok())?
     } else {
         remote.as_str()
     };
-    Some(hash_token(ip))
+    Some(ip.parse::<std::net::IpAddr>().ok()?.to_string())
+}
+
+fn encrypt_ip(ip: &str, key: &[u8; 32]) -> Option<String> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
+    let mut nonce = [0u8; 24];
+    random_fill(&mut nonce).ok()?;
+    let encrypted = cipher.encrypt(XNonce::from_slice(&nonce), ip.as_bytes()).ok()?;
+    let mut payload = nonce.to_vec();
+    payload.extend(encrypted);
+    Some(encode_hex(&payload))
+}
+
+fn decrypt_ip(value: &str, key: &[u8; 32]) -> Option<String> {
+    let payload = decode_hex(value)?;
+    if payload.len() <= 24 { return None; }
+    let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
+    let plaintext = cipher.decrypt(XNonce::from_slice(&payload[..24]), &payload[24..]).ok()?;
+    String::from_utf8(plaintext).ok()
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0 { return None; }
+    value.as_bytes().chunks_exact(2).map(|pair| {
+        let high = (pair[0] as char).to_digit(16)? as u8;
+        let low = (pair[1] as char).to_digit(16)? as u8;
+        Some((high << 4) | low)
+    }).collect()
 }
 
 fn request_country(headers: &HeaderMap, state: &AppState) -> String {
