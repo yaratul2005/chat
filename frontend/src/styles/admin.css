@@ -3,7 +3,7 @@
 .admin-loading { display: grid; min-height: 100vh; place-items: center; color: var(--admin-muted); }
 .admin-locked, .admin-login { width: min(100% - 36px, 440px); margin: 0 auto; padding: 42px; border: 1px solid var(--admin-line); border-radius: 24px; background: color-mix(in srgb, var(--admin-panel) 94%, transparent); box-shadow: 0 30px 100px #0007; }
 .admin-locked { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
-.admin-login { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+.admin-login { position: absolute; top: 50%; left: 50%; max-height: calc(100dvh - 28px); overflow-y: auto; transform: translate(-50%, -50%); }
 .admin-mark { width: 42px; height: 42px; display: inline-grid; place-items: center; border-radius: 13px; color: #111; background: #f2f1ed; font-size: 12px; font-weight: 800; letter-spacing: -.05em; }
 .admin-kicker { margin: 24px 0 8px; color: var(--admin-green); font-size: 10px; font-weight: 750; letter-spacing: .15em; }
 .admin-login h1, .admin-locked h1 { margin: 0; font-size: 32px; letter-spacing: -.055em; }
@@ -13,6 +13,8 @@
 .admin-login input:focus, .admin-search:focus { border-color: var(--admin-green); }
 .admin-primary { width: 100%; min-height: 46px; margin: 8px 0 18px; border: 0; border-radius: 999px; color: #10110f; background: #f4f3ef; font: inherit; font-size: 13px; font-weight: 750; cursor: pointer; }
 .admin-primary:disabled { opacity: .65; cursor: wait; }
+.admin-captcha-message { padding: 10px 0; color: #f0a19a; font-size: 11px; line-height: 1.5; }
+.admin-login .turnstile-widget { display: flex; justify-content: center; margin: 12px 0; }
 .admin-login > a, .admin-locked > a { color: var(--admin-muted); font-size: 12px; text-decoration: none; }
 .admin-login > a:hover, .admin-locked > a:hover { color: var(--admin-text); }
 .admin-shell code { padding: 2px 5px; border-radius: 5px; background: #292925; color: #e4e2da; font-size: .92em; }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import './styles/admin.css';
+import TurnstileWidget from './components/TurnstileWidget';
 
 type Report = { report_id: number; reporter_username: string; target_username: string; target_id: number; reason: string; note?: string; created_at: number; status: string; review_note?: string; reviewed_by?: string };
 type User = { id: number; username: string; age: number; gender: string; country: string; online: boolean; busy: boolean; restricted: boolean; last_seen_at: number; expires_at: number };
@@ -20,6 +21,10 @@ export default function AdminApp() {
   const [authenticated, setAuthenticated] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [turnstileLoaded, setTurnstileLoaded] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [activeTab, setActiveTab] = useState<'overview' | 'reports' | 'users' | 'audit'>('overview');
   const [overview, setOverview] = useState<Overview | null>(null);
   const [reports, setReports] = useState<Report[]>([]);
@@ -29,6 +34,17 @@ export default function AdminApp() {
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    fetch('/api/v1/security/turnstile', { credentials: 'same-origin', cache: 'no-store' })
+      .then(response => response.json())
+      .then((config: { enabled?: boolean; site_key?: string }) => {
+        if (live) { setTurnstileSiteKey(config.enabled ? config.site_key ?? null : null); setTurnstileLoaded(true); }
+      })
+      .catch(() => { if (live) setTurnstileLoaded(true); });
+    return () => { live = false; };
+  }, []);
 
   const load = useCallback(async () => {
     const [summary, reportData, userData, auditData] = await Promise.all([
@@ -54,9 +70,10 @@ export default function AdminApp() {
 
   async function signIn(event: FormEvent) {
     event.preventDefault(); setBusy(true); setError('');
-    try { await api('/login', { method: 'POST', body: JSON.stringify({ username, password }) }); setPassword(''); setAuthenticated(true); }
+    if (!turnstileToken) { setBusy(false); setError('Complete the Cloudflare security check before signing in.'); return; }
+    try { await api('/login', { method: 'POST', body: JSON.stringify({ username, password, turnstile_token: turnstileToken }) }); setPassword(''); setAuthenticated(true); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Sign in failed.'); }
-    finally { setBusy(false); }
+    finally { setBusy(false); setTurnstileToken(''); setTurnstileResetKey(value => value + 1); }
   }
   async function signOut() {
     try { await api('/session', { method: 'DELETE' }); } catch { /* The server may already have expired the session. */ }
@@ -82,7 +99,7 @@ export default function AdminApp() {
 
   if (configured === null) return <main className="admin-shell"><section className="admin-locked"><span className="admin-mark">SC</span><p className="admin-kicker">OWNER CONTROL ROOM</p><h1>{error ? 'Admin portal unavailable' : 'Checking access…'}</h1><p>{error || 'Connecting securely to the backend.'}</p>{error && <button className="admin-primary" onClick={() => window.location.reload()}>Try again</button>}</section></main>;
   if (!configured) return <main className="admin-shell"><section className="admin-locked"><span className="admin-mark">SC</span><p className="admin-kicker">OWNER CONTROL ROOM</p><h1>Admin access is not configured</h1><p>Set <code>ADMIN_USERNAME</code> and an Argon2 <code>ADMIN_PASSWORD_HASH</code> on the backend server, then restart it.</p><a href="/">Return to StrangerChat</a></section></main>;
-  if (!authenticated) return <main className="admin-shell"><form className="admin-login" onSubmit={signIn}><span className="admin-mark">SC</span><p className="admin-kicker">PRIVATE · OWNER ONLY</p><h1>Welcome back.</h1><p>Sign in to review reports and manage the community.</p><label>Admin username<input autoComplete="username" required value={username} onChange={event => setUsername(event.target.value)} /></label><label>Password<input type="password" autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)} /></label>{error && <div className="admin-error" role="alert">{error}</div>}<button className="admin-primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in securely'}</button><a href="/">Back to StrangerChat</a></form></main>;
+  if (!authenticated) return <main className="admin-shell"><form className="admin-login" onSubmit={signIn}><span className="admin-mark">SC</span><p className="admin-kicker">PRIVATE · OWNER ONLY</p><h1>Welcome back.</h1><p>Sign in to review reports and manage the community.</p><label>Admin username<input autoComplete="username" required value={username} onChange={event => setUsername(event.target.value)} /></label><label>Password<input type="password" autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)} /></label>{turnstileSiteKey ? <TurnstileWidget key={turnstileResetKey} siteKey={turnstileSiteKey} action="admin_login" onToken={setTurnstileToken} onError={() => setError('Cloudflare verification could not load. Refresh and try again.')} /> : <p className="admin-captcha-message">{turnstileLoaded ? 'Cloudflare bot protection is not configured. Admin sign-in is unavailable.' : 'Loading security check…'}</p>}{error && <div className="admin-error" role="alert">{error}</div>}<button className="admin-primary" disabled={busy || !turnstileToken}>{busy ? 'Signing in…' : 'Sign in securely'}</button><a href="/">Back to StrangerChat</a></form></main>;
 
   return <main className="admin-shell admin-dashboard"><header className="admin-topbar"><a className="admin-brand" href="/"><span className="admin-mark">SC</span><span>StrangerChat<small>OWNER CONSOLE</small></span></a><div className="admin-top-actions"><span>Signed in as <b>{overview?.username ?? username}</b></span><button onClick={signOut}>Sign out</button></div></header>
     <div className="admin-layout"><aside className="admin-sidebar"><p className="admin-kicker">WORKSPACE</p>{(['overview', 'reports', 'users', 'audit'] as const).map(tab => <button className={activeTab === tab ? 'selected' : ''} key={tab} onClick={() => setActiveTab(tab)}>{tab === 'overview' ? 'Overview' : tab === 'reports' ? 'Moderation reports' : tab === 'users' ? 'User directory' : 'Audit trail'}{tab === 'reports' && overview?.open_reports ? <i>{overview.open_reports}</i> : null}</button>)}<div className="admin-side-note">Private owner tools<br />Changes are recorded in the audit trail.</div></aside>

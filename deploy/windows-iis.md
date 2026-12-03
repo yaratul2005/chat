@@ -64,6 +64,19 @@ For boot startup, schedule `C:\website\deploy\start-strangerchat.ps1` in Task Sc
 
 The private moderation and operations console is served at `https://strangerchat.help/admin`. It has no default credentials and remains locked until both `ADMIN_USERNAME` and `ADMIN_PASSWORD_HASH` are configured for the backend process. The password hash uses Argon2; the raw password is never saved by the application. Admin sessions are separate from guest sessions, stored as token hashes in MongoDB, expire after 12 hours, and use an HttpOnly, SameSite=Strict cookie. Reports and administrative decisions are stored in MongoDB; the existing JSONL report file is retained as a migration/backup mirror.
 
+Guest session creation and admin sign-in require Cloudflare Turnstile. In the Cloudflare dashboard, create a Managed Turnstile widget and allow the `strangerchat.help` hostname. Add its site key and secret key to machine environment variables in an elevated PowerShell. Prompt for the secret so it is not included in command history:
+
+```powershell
+$turnstileSiteKey = Read-Host 'Turnstile site key'
+$turnstileSecretSecure = Read-Host 'Turnstile secret key' -AsSecureString
+$turnstileSecret = [System.Net.NetworkCredential]::new('', $turnstileSecretSecure).Password
+[Environment]::SetEnvironmentVariable('TURNSTILE_SITE_KEY', $turnstileSiteKey, 'Machine')
+[Environment]::SetEnvironmentVariable('TURNSTILE_SECRET_KEY', $turnstileSecret, 'Machine')
+Remove-Variable turnstileSiteKey, turnstileSecretSecure, turnstileSecret
+```
+
+The startup script reads those machine variables each time the backend starts. Restart the scheduled task after configuring them. The backend fails closed for account creation and admin login if the keys are missing or Siteverify is unavailable; configure the Turnstile widget before deploying this backend update. Keep the secret key out of Git and never put it in frontend code. The frontend loads the public site key from `/api/v1/security/turnstile` and sends each one-use token to the backend for Cloudflare verification, including the expected hostname and form action.
+
 After building the release executable, run this from an elevated PowerShell. The executable prompts for the password without echoing it and prints an Argon2 hash. Store the hash and username in machine environment variables so the scheduled backend process can read them; never commit the hash or the raw password to Git.
 
 ```powershell

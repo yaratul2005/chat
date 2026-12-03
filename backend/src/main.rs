@@ -40,10 +40,14 @@ struct AppState {
     allowed_origins: Arc<HashSet<String>>,
     secure_cookie: bool,
     trust_proxy_headers: bool,
+    public_hostname: String,
     reports_path: Arc<PathBuf>,
     mongo: Option<Arc<MongoStore>>,
     admin_username: Option<String>,
     admin_password_hash: Option<String>,
+    turnstile_site_key: Option<String>,
+    turnstile_secret_key: Option<String>,
+    http_client: reqwest::Client,
 }
 
 #[derive(Clone)]
@@ -137,6 +141,8 @@ struct CreateSessionRequest {
     username: Option<String>,
     gender: String,
     accepted_terms: bool,
+    #[serde(default)]
+    turnstile_token: String,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +246,14 @@ struct AdminUserRecord {
 struct AdminLoginRequest {
     username: String,
     password: String,
+    turnstile_token: String,
+}
+
+#[derive(Deserialize)]
+struct TurnstileVerification {
+    success: bool,
+    hostname: Option<String>,
+    action: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -302,16 +316,22 @@ impl AppState {
     fn new(public_origin: String, allowed_origins: HashSet<String>, reports_path: PathBuf, trust_proxy_headers: bool, restricted_ips: HashMap<String, u64>, mongo: Option<Arc<MongoStore>>) -> Self {
         let mut chat_state = ChatState::default();
         chat_state.restricted_ips = restricted_ips;
+        let public_hostname = public_origin.split_once("://").map(|(_, host)| host).unwrap_or(&public_origin)
+            .split('/').next().unwrap_or_default().split(':').next().unwrap_or_default().to_ascii_lowercase();
         Self {
             next_client_id: Arc::new(AtomicU64::new(1)),
             inner: Arc::new(Mutex::new(chat_state)),
             allowed_origins: Arc::new(allowed_origins),
             secure_cookie: public_origin.starts_with("https://"),
             trust_proxy_headers,
+            public_hostname,
             reports_path: Arc::new(reports_path),
             mongo,
             admin_username: std::env::var("ADMIN_USERNAME").ok().filter(|value| !value.trim().is_empty()),
             admin_password_hash: std::env::var("ADMIN_PASSWORD_HASH").ok().filter(|value| !value.trim().is_empty()),
+            turnstile_site_key: std::env::var("TURNSTILE_SITE_KEY").ok().filter(|value| !value.trim().is_empty()),
+            turnstile_secret_key: std::env::var("TURNSTILE_SECRET_KEY").ok().filter(|value| !value.trim().is_empty()),
+            http_client: reqwest::Client::new(),
         }
     }
 }
@@ -613,6 +633,7 @@ async fn main() {
         .route("/api/v1/admin/reports", get(admin_reports))
         .route("/api/v1/admin/reports/{report_id}", put(admin_update_report))
         .route("/api/v1/admin/audit", get(admin_audit_log))
+        .route("/api/v1/security/turnstile", get(turnstile_config))
         .route("/ws", get(ws_handler))
         .fallback_service(spa_service)
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -646,6 +667,34 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok", service: "strangerchat.help", engine: "rust-axum-tokio", online_users })
 }
 
+async fn turnstile_config(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let enabled = state.turnstile_site_key.as_ref().is_some_and(|value| !value.is_empty())
+        && state.turnstile_secret_key.as_ref().is_some_and(|value| !value.is_empty());
+    Json(json!({ "enabled": enabled, "site_key": if enabled { state.turnstile_site_key.as_deref() } else { None } }))
+}
+
+async fn verify_turnstile(state: &AppState, token: &str, action: &str) -> Result<(), ApiError> {
+    let (Some(site_key), Some(secret_key)) = (state.turnstile_site_key.as_deref(), state.turnstile_secret_key.as_deref()) else {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bot_check_unavailable", "Bot protection is not configured. Please try again later."));
+    };
+    if site_key.is_empty() || secret_key.is_empty() || token.trim().is_empty() || token.len() > 2048 {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "bot_check_required", "Complete the security check and try again."));
+    }
+    let verification = state.http_client.post("https://challenges.cloudflare.com/turnstile/v0/siteverify")
+        .timeout(Duration::from_secs(5))
+        .form(&[("secret", secret_key), ("response", token)])
+        .send().await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bot_check_unavailable", "The security check is temporarily unavailable. Please try again."))?
+        .json::<TurnstileVerification>().await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bot_check_unavailable", "The security check is temporarily unavailable. Please try again."))?;
+    let valid_host = verification.hostname.as_deref().is_some_and(|hostname| hostname.eq_ignore_ascii_case(&state.public_hostname));
+    if !verification.success || !valid_host || verification.action.as_deref() != Some(action) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "bot_check_failed", "The security check expired or could not be verified. Please try again."));
+    }
+    Ok(())
+}
+
 async fn admin_status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let configured = state.admin_username.is_some()
         && state.admin_password_hash.as_deref().is_some_and(|hash| PasswordHash::new(hash).is_ok());
@@ -674,6 +723,7 @@ async fn admin_login(
             return Err(ApiError::rate_limited());
         }
     }
+    verify_turnstile(&state, &input.turnstile_token, "admin_login").await?;
     let parsed_hash = PasswordHash::new(password_hash)
         .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "admin_not_configured", "Admin access has not been configured correctly."))?;
     let password_valid = Argon2::default().verify_password(input.password.as_bytes(), &parsed_hash).is_ok();
@@ -926,6 +976,7 @@ async fn create_session(
     if !input.accepted_terms {
         return Err(ApiError::bad_request("terms_required", "Accept the terms and confirm you are 18 or older."));
     }
+    verify_turnstile(&state, &input.turnstile_token, "signup").await?;
     let gender = match input.gender.trim().to_ascii_lowercase().as_str() {
         "male" => "Male",
         "female" => "Female",
