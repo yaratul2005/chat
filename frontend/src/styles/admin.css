@@ -82,6 +82,7 @@
 .admin-loading-line { display: flex; align-items: center; gap: 9px; margin: -14px 0 16px; color: var(--admin-muted); font-size: 11px; animation: admin-fade-in .2s ease-out; }
 .admin-loading-line > span, .admin-spinner { width: 14px; height: 14px; border: 2px solid var(--admin-line); border-top-color: var(--admin-green); border-radius: 50%; animation: admin-spin .75s linear infinite; }
 .admin-user-actions { display: flex; gap: 6px; }
+.admin-user-actions .admin-small:disabled { opacity: .55; cursor: wait; }
 .admin-modal-backdrop { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 20px; background: rgb(0 0 0 / 72%); backdrop-filter: blur(5px); animation: admin-fade-in .18s ease-out; }
 .admin-modal { position: relative; width: min(100%, 460px); max-height: min(90vh, 720px); overflow: auto; padding: 28px; border: 1px solid var(--admin-line); border-radius: 18px; color: var(--admin-text); background: var(--admin-panel); box-shadow: 0 24px 80px rgb(0 0 0 / 45%); animation: admin-modal-in .22s cubic-bezier(.2,.8,.2,1); }
 .admin-modal .admin-kicker { margin: 0 0 9px; }

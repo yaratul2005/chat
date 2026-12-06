@@ -8,7 +8,7 @@ use axum::{
         HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
@@ -698,6 +698,35 @@ async fn cleanup_chat_history_files(history_dir: &PathBuf, locks: Option<&Mutex<
     Ok(())
 }
 
+async fn remove_user_chat_history_files(history_dir: &PathBuf, locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>, user_id: UserId) -> Result<(), String> {
+    let mut entries = match tokio::fs::read_dir(history_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
+        if entry.path().extension().map_or(true, |extension| extension != "jsonl") { continue; }
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = filename.strip_suffix(".jsonl") else { continue };
+        let Some((left, right)) = stem.split_once('_') else { continue };
+        let (Ok(left_id), Ok(right_id)) = (left.parse::<UserId>(), right.parse::<UserId>()) else { continue };
+        if left_id != user_id && right_id != user_id { continue; }
+        let conversation_id = format!("{left_id}:{right_id}");
+        let lock = {
+            let mut lock_map = locks.lock().await;
+            lock_map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            lock_map.entry(conversation_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _history_guard = lock.lock().await;
+        match tokio::fs::remove_file(entry.path()).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--hash-admin-password") {
@@ -836,6 +865,7 @@ async fn main() {
         .route("/api/v1/admin/session", get(admin_session).delete(admin_logout))
         .route("/api/v1/admin/overview", get(admin_overview))
         .route("/api/v1/admin/users", get(admin_users))
+        .route("/api/v1/admin/users/{user_id}", delete(admin_delete_user))
         .route("/api/v1/admin/users/{user_id}/ip", get(admin_user_ip))
         .route("/api/v1/admin/users/{user_id}/restriction", put(admin_restrict_user).delete(admin_release_user))
         .route("/api/v1/admin/ip-bans", get(admin_ip_bans).post(admin_create_ip_ban).delete(admin_release_ip_ban))
@@ -1033,6 +1063,40 @@ async fn admin_users(State(state): State<AppState>, headers: HeaderMap, Query(qu
     users.sort_by(|left, right| right.online.cmp(&left.online).then_with(|| left.username.cmp(&right.username)));
     users.truncate(100);
     Ok(Json(json!({ "users": users })))
+}
+
+async fn admin_delete_user(State(state): State<AppState>, headers: HeaderMap, Path(user_id): Path<UserId>) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let actor = require_admin(&headers, &state).await?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let session_exists = mongo.sessions.find_one(doc! { "profile.id": user_id as i64 }).await.map_err(|_| ApiError::storage_unavailable())?.is_some();
+    if !session_exists {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "user_not_found", "That user profile could not be found."));
+    }
+
+    mongo.sessions.delete_many(doc! { "profile.id": user_id as i64 }).await.map_err(|_| ApiError::storage_unavailable())?;
+    mongo.moderation_restrictions.delete_one(doc! { "_id": user_id.to_string() }).await.map_err(|_| ApiError::storage_unavailable())?;
+
+    let mut guard = state.inner.lock().await;
+    guard.sessions.retain(|_, session| session.profile.id != user_id);
+    guard.restricted_users.remove(&user_id);
+    guard.blocks.retain(|(left, right)| *left != user_id && *right != user_id);
+    let clients = guard.clients.iter().filter_map(|(client_id, client)| (client.user_id == user_id).then_some(*client_id)).collect::<Vec<_>>();
+    for client_id in &clients {
+        if let Some(peer_id) = guard.pairs.remove(client_id) {
+            guard.pairs.remove(&peer_id);
+            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
+        }
+        send_event(&mut guard, *client_id, ServerEvent::SessionEnded);
+        guard.clients.remove(client_id);
+    }
+    broadcast_presence(&mut guard);
+    drop(guard);
+
+    remove_user_chat_history_files(&state.chat_history_dir, &state.chat_history_locks, user_id).await.map_err(|_| ApiError::storage_unavailable())?;
+    mongo.chat_history.delete_many(doc! { "participants": user_id as i64 }).await.map_err(|_| ApiError::storage_unavailable())?;
+    write_admin_audit(mongo, &actor, "user_deleted", "user", &user_id.to_string(), Some("Profile and chat history deleted by administrator.".to_string())).await?;
+    Ok(Json(json!({ "deleted": true })))
 }
 
 async fn admin_user_ip(State(state): State<AppState>, headers: HeaderMap, Path(user_id): Path<UserId>) -> Result<Response, ApiError> {
@@ -1405,13 +1469,7 @@ async fn update_me(
     let mut guard = state.inner.lock().await;
     let current_session = guard.sessions.get(&token_hash).cloned().ok_or_else(ApiError::unauthorized)?;
     let current = current_session.profile.clone();
-    let username = match input.username.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => validate_username(value)?,
-        None => current.username.clone(),
-    };
-    if guard.sessions.iter().any(|(key, session)| key != &token_hash && session.profile.username.eq_ignore_ascii_case(&username) && session.expires_at > Instant::now()) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
-    }
+    let username = immutable_username(&current.username, input.username.as_deref())?;
     let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
     session.profile.username = username;
     session.profile.age = input.age;
@@ -1444,30 +1502,8 @@ async fn update_me(
 
 async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     ensure_origin(&headers, &state)?;
-    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
-    let session = {
-        let guard = state.inner.lock().await;
-        guard.sessions.get(&token_hash).cloned().ok_or_else(ApiError::unauthorized)?
-    };
-    let user_id = session.profile.id;
-    if state.inner.lock().await.restricted_users.contains(&user_id) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "restricted_pending_review", "This session is temporarily restricted while a safety report is reviewed."));
-    }
-    state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?.sessions.delete_one(doc! { "_id": token_hash.as_str() }).await.map_err(|_| ApiError::storage_unavailable())?;
-    let mut guard = state.inner.lock().await;
-    guard.sessions.remove(&token_hash);
-    let client_ids = guard.clients.iter().filter_map(|(id, client)| (client.user_id == user_id).then_some(*id)).collect::<Vec<_>>();
-    for client_id in client_ids {
-        if let Some(peer_id) = guard.pairs.remove(&client_id) {
-            guard.pairs.remove(&peer_id);
-            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
-        }
-        send_event(&mut guard, client_id, ServerEvent::SessionEnded);
-        guard.clients.remove(&client_id);
-    }
-    let secure = if state.secure_cookie { "; Secure" } else { "" };
-    let cookie = format!("sc_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
-    Ok((StatusCode::OK, [(SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+    let _token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required", "Only an administrator can delete a user profile."))
 }
 
 async fn list_users(
@@ -2117,6 +2153,15 @@ fn validate_username(raw: &str) -> Result<String, ApiError> {
     Ok(username)
 }
 
+fn immutable_username(current: &str, requested: Option<&str>) -> Result<String, ApiError> {
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else { return Ok(current.to_string()) };
+    let requested = validate_username(requested)?;
+    if !requested.eq_ignore_ascii_case(current) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "username_locked", "Usernames cannot be changed after profile creation. Only an administrator can delete the profile."));
+    }
+    Ok(current.to_string())
+}
+
 fn consume_rate_limit(state: &mut ChatState, key: &str, max_requests: usize, window: Duration) -> bool {
     let now = Instant::now();
     let allowed = {
@@ -2152,7 +2197,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_rate_limit, request_country, request_ip_hash, validate_username, AppState, ChatState};
+    use super::{consume_rate_limit, immutable_username, request_country, request_ip_hash, validate_username, AppState, ChatState};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -2164,6 +2209,14 @@ mod tests {
         assert!(validate_username("ab").is_err());
         assert!(validate_username("not a name").is_err());
         assert!(validate_username("admin").is_err());
+    }
+
+    #[test]
+    fn usernames_cannot_change_after_profile_creation() {
+        assert_eq!(immutable_username("ratul", Some("Ratul")).unwrap(), "ratul");
+        assert_eq!(immutable_username("ratul", None).unwrap(), "ratul");
+        assert_eq!(immutable_username("ratul", Some(" ")).unwrap(), "ratul");
+        assert_eq!(immutable_username("ratul", Some("new_name")).unwrap_err().code, "username_locked");
     }
 
     #[test]
