@@ -9,6 +9,7 @@ export default defineConfig({
       input: {
         chat: resolve(process.cwd(), 'index.html'),
         home: resolve(process.cwd(), 'Home/index.html'),
+        bangladesh: resolve(process.cwd(), 'bangladesh.html'),
       },
     },
   },
