@@ -956,7 +956,7 @@ async fn main() {
         .route("/readyz", get(health))
         .route("/api/v1/sessions", post(create_session))
         .route("/api/v1/me", put(update_me).get(get_me).delete(end_session))
-        .route("/api/v1/auth/google/start", get(google_oauth_start))
+        .route("/api/v1/auth/google/start", post(google_oauth_start))
         .route("/api/v1/auth/google/callback", get(google_oauth_callback))
         .route("/api/v1/me/profile", put(update_profile_details))
         .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
@@ -1604,21 +1604,19 @@ struct GoogleIdClaims {
     nonce: String,
 }
 
-async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (Some(client_id), Some(_)) = (state.google_client_id.as_ref(), state.google_client_secret.as_ref()) else {
-        return google_oauth_redirect(&state, "not_configured");
-    };
-    let Some(session_hash) = bound_session_hash(&headers, &state).await else {
-        return google_oauth_redirect(&state, "session_expired");
-    };
+async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let client_id = state.google_client_id.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "google_unavailable", "Google sign-in is not configured yet."))?;
+    state.google_client_secret.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "google_unavailable", "Google sign-in is not configured yet."))?;
+    let session_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
     {
         let mut guard = state.inner.lock().await;
         if !consume_rate_limit(&mut guard, &format!("google-oauth:{session_hash}"), 5, Duration::from_secs(15 * 60)) {
-            return google_oauth_redirect(&state, "try_again");
+            return Err(ApiError::rate_limited());
         }
     }
-    let Ok(oauth_state) = random_secret_hex() else { return google_oauth_redirect(&state, "try_again") };
-    let Ok(nonce) = random_secret_hex() else { return google_oauth_redirect(&state, "try_again") };
+    let oauth_state = random_secret_hex()?;
+    let nonce = random_secret_hex()?;
     {
         let mut guard = state.inner.lock().await;
         guard.google_oauth_states.retain(|_, value| value.expires_at > Instant::now());
@@ -1629,10 +1627,7 @@ async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -
         });
     }
     let callback = format!("{}/api/v1/auth/google/callback", state.public_origin.trim_end_matches('/'));
-    let mut authorize_url = match url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
-        Ok(url) => url,
-        Err(_) => return google_oauth_redirect(&state, "try_again"),
-    };
+    let mut authorize_url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").map_err(|_| ApiError::storage_unavailable())?;
     authorize_url.query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", &callback)
@@ -1641,13 +1636,12 @@ async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -
         .append_pair("state", &oauth_state)
         .append_pair("nonce", &nonce)
         .append_pair("prompt", "select_account");
-    let mut response = (StatusCode::FOUND, [(axum::http::header::LOCATION, authorize_url.to_string())]).into_response();
+    let mut response = Json(json!({ "authorization_url": authorize_url.as_str() })).into_response();
     response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    if let Ok(cookie) = HeaderValue::from_str(&format!("sc_google_oauth={oauth_state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=600{}", if state.secure_cookie { "; Secure" } else { "" })) {
-        response.headers_mut().append(SET_COOKIE, cookie);
-    }
-    response
+    let cookie = HeaderValue::from_str(&format!("sc_google_oauth={oauth_state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=600{}", if state.secure_cookie { "; Secure" } else { "" })).map_err(|_| ApiError::storage_unavailable())?;
+    response.headers_mut().append(SET_COOKIE, cookie);
+    Ok(response)
 }
 
 async fn google_oauth_callback(

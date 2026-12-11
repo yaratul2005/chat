@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 
 type Relationship = 'Single' | 'Taken' | 'Complicated';
 type Profile = { id: number; username: string; display_name?: string; age: number; gender: string; bio?: string; relationship?: string; avatar_version?: number; email?: string; google_linked?: boolean };
-type ApiResult = { user?: Profile; username?: string; email?: string; google_linked?: boolean; error?: { message?: string; code?: string } };
+type ApiResult = { user?: Profile; username?: string; email?: string; google_linked?: boolean; authorization_url?: string; error?: { message?: string; code?: string } };
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
 async function responseData(response: Response): Promise<ApiResult> {
@@ -25,6 +25,7 @@ export default function ProfilePage() {
   const [previewUrl, setPreviewUrl] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -136,6 +137,23 @@ export default function ProfilePage() {
     }
   }
 
+  async function beginGoogleOAuth() {
+    setOauthMessage('');
+    setGoogleBusy(true);
+    try {
+      const response = await fetch('/api/v1/auth/google/start', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+      const result = await responseData(response);
+      if (!response.ok) throw new Error(result.error?.message ?? 'Could not start Google sign-in.');
+      if (!result.authorization_url || new URL(result.authorization_url).origin !== 'https://accounts.google.com') {
+        throw new Error('Google sign-in returned an invalid authorization address.');
+      }
+      window.location.assign(result.authorization_url);
+    } catch (reason) {
+      setOauthMessage(reason instanceof Error ? reason.message : 'Could not start Google sign-in.');
+      setGoogleBusy(false);
+    }
+  }
+
   const currentAvatar = profile?.avatar_version ? `/api/v1/users/${profile.id}/avatar?v=${profile.avatar_version}` : '';
   const avatarSource = previewUrl || (removeAvatar ? '' : currentAvatar);
 
@@ -169,6 +187,6 @@ export default function ProfilePage() {
       </form> : <section className="profile-page-card profile-page-error-state"><h2>Profile unavailable</h2><p>{error || 'We could not load your account.'}</p><a className="primary-button" href="/chat">Return to chat</a></section>}
       <p className="profile-page-footnote">Your username, age, and gender stay locked to protect your account identity.</p>
     </div>
-    {verificationOpen && <div className="modal-backdrop profile-verification-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setVerificationOpen(false); }}><section className="modal-card profile-verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title"><button className="modal-close icon-button" type="button" aria-label="Close Google connection" onClick={() => setVerificationOpen(false)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="profile-verification-icon google-icon" aria-hidden="true">G</span><span className="eyebrow">ACCOUNT SECURITY</span><h2 id="verification-title">Connect your Google account</h2><p>Use a Google account with a verified email to unlock profile edits. StrangerChat receives your Google account ID and email address only; it does not get access to Gmail or Drive.</p>{oauthMessage && <p className="profile-page-error" role="alert">{oauthMessage}</p>}<div className="profile-form-actions"><button className="profile-text-button" type="button" onClick={() => setVerificationOpen(false)}>Cancel</button><a className="primary-button" href="/api/v1/auth/google/start">Continue with Google</a></div><p className="profile-page-footnote">Connecting Google verifies this profile. It does not restore an anonymous chat session if that session expires.</p></section></div>}
+    {verificationOpen && <div className="modal-backdrop profile-verification-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !googleBusy) setVerificationOpen(false); }}><section className="modal-card profile-verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title"><button className="modal-close icon-button" type="button" aria-label="Close Google connection" disabled={googleBusy} onClick={() => setVerificationOpen(false)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="profile-verification-icon google-icon" aria-hidden="true">G</span><span className="eyebrow">ACCOUNT SECURITY</span><h2 id="verification-title">Connect your Google account</h2><p>Use a Google account with a verified email to unlock profile edits. StrangerChat receives your Google account ID and email address only; it does not get access to Gmail or Drive.</p>{oauthMessage && <p className="profile-page-error" role="alert">{oauthMessage}</p>}<div className="profile-form-actions"><button className="profile-text-button" type="button" disabled={googleBusy} onClick={() => setVerificationOpen(false)}>Cancel</button><button className="primary-button" type="button" disabled={googleBusy} onClick={beginGoogleOAuth}>{googleBusy ? 'Connecting…' : 'Continue with Google'}</button></div><p className="profile-page-footnote">Connecting Google verifies this profile. It does not restore an anonymous chat session if that session expires.</p></section></div>}
   </main>;
 }
