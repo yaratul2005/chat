@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, follow" />
+    <meta name="theme-color" content="#0d0c0d" />
+    <title>Page not found — StrangerChat</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="stylesheet" href="/legal.css" />
+    <script src="/theme-init.js"></script>
+    <style>
+      .not-found { width: min(100% - 40px, 1060px); min-height: calc(100dvh - 190px); display: grid; grid-template-columns: 1fr .9fr; align-items: center; gap: clamp(28px, 7vw, 96px); margin: 0 auto; padding: 68px 0; }
+      .not-found-copy { position: relative; z-index: 1; }
+      .not-found-code { display: inline-block; margin-bottom: 16px; color: var(--legal-accent); font-size: 12px; font-weight: 750; letter-spacing: .18em; }
+      .not-found h1 { max-width: 560px; margin: 0; font-size: clamp(42px, 7vw, 76px); line-height: .99; letter-spacing: -.065em; }
+      .not-found p { max-width: 440px; margin: 20px 0 28px; color: var(--legal-muted); font-size: 16px; }
+      .not-found-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+      .not-found-actions a { min-height: 46px; display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 0 18px; border: 1px solid var(--legal-line); border-radius: 999px; font-size: 12px; font-weight: 650; text-decoration: none; transition: transform 160ms ease, background 160ms ease; }
+      .not-found-actions a:first-child { border-color: var(--legal-panel); background: var(--legal-panel); color: white; }
+      .not-found-actions a:hover { transform: translateY(-2px); }
+      .not-found-art { width: 100%; max-width: 440px; justify-self: center; overflow: visible; }
+      .not-found-art .float { transform-origin: center; animation: float 4s ease-in-out infinite; }
+      @keyframes float { 50% { transform: translateY(-9px); } }
+      @media (max-width: 700px) { .not-found { min-height: auto; grid-template-columns: 1fr; gap: 35px; padding: 54px 0 72px; } .not-found-art { width: min(82%, 330px); grid-row: 1; } .not-found-copy { grid-row: 2; } .not-found h1 { font-size: clamp(42px, 13vw, 62px); } .not-found p { font-size: 14px; } }
+      @media (prefers-reduced-motion: reduce) { .not-found-art .float, .not-found-actions a { animation: none; transition: none; } }
+    </style>
+  </head>
+  <body>
+    <header class="legal-header">
+      <a class="legal-brand" href="/" aria-label="StrangerChat home"><img src="/strangerchat-mark.png" alt="" />StrangerChat</a>
+      <nav aria-label="Main navigation"><a href="/safety">Your safety</a><a class="start-link" href="/chat">Start chat&nbsp; →</a></nav>
+    </header>
+    <main class="not-found">
+      <section class="not-found-copy">
+        <span class="not-found-code">ERROR 404 · PAGE NOT FOUND</span>
+        <h1>This page got lost in the conversation.</h1>
+        <p>The address may have changed, or the page may no longer be here. Let’s get you back to a place you know.</p>
+        <div class="not-found-actions"><a href="/">Go to homepage <span aria-hidden="true">→</span></a><a href="/chat">Open chat</a></div>
+      </section>
+      <svg class="not-found-art" viewBox="0 0 440 360" role="img" aria-labelledby="lost-title lost-desc" xmlns="http://www.w3.org/2000/svg">
+        <title id="lost-title">A lost chat bubble</title><desc id="lost-desc">An outlined message bubble floats among small stars above the number 404.</desc>
+        <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M48 282h344" stroke="var(--legal-line)" />
+          <g class="float"><path d="M132 67c0-16 13-29 29-29h119c16 0 29 13 29 29v74c0 16-13 29-29 29h-61l-35 28v-28h-23c-16 0-29-13-29-29z" fill="var(--legal-surface)" stroke="var(--legal-text)" stroke-width="2" />
+            <path d="M192 106h57m-57 19h36" stroke="var(--legal-muted)" stroke-width="4" />
+            <circle cx="173" cy="125" r="3" fill="var(--legal-accent)" stroke="none" />
+            <path d="M97 89h13m-6-7v14M339 73h16m-8-8v16M328 207h12m-6-6v12" stroke="var(--legal-accent)" stroke-width="2" />
+          </g>
+          <path d="M76 239h288" stroke="var(--legal-line)" />
+        </g>
+        <text x="220" y="263" text-anchor="middle" fill="var(--legal-text)" font-family="var(--legal-font)" font-size="48" font-weight="750" letter-spacing="-3">404</text>
+      </svg>
+    </main>
+    <footer class="legal-footer"><a class="legal-brand" href="/"><img src="/strangerchat-mark.png" alt="" />StrangerChat</a><p>A place for adults to meet and talk. 18+ only.</p><nav aria-label="Footer"><a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a></nav><small>© 2026 StrangerChat</small></footer>
+  </body>
+</html>

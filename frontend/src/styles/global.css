@@ -197,12 +197,22 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .toast > svg { flex: 0 0 auto; color: var(--accent); }
 .toast button { flex: 0 0 auto; display: grid; place-items: center; margin-left: auto; padding: 4px; border: 0; color: var(--muted); background: transparent; cursor: pointer; }
 
+.boot-screen { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 13px; color: var(--text); background: var(--bg); opacity: 1; transition: opacity 220ms ease; }
+.boot-screen-leaving { opacity: 0; pointer-events: none; }
+.boot-mark { width: 58px; height: 58px; display: grid; place-items: center; overflow: hidden; border-radius: 18px; background: var(--panel); animation: boot-mark-in 420ms cubic-bezier(.2,.8,.2,1) both; }
+.boot-mark img { width: 44px; height: 44px; object-fit: contain; }
+.boot-wordmark { font-size: 15px; font-weight: 700; letter-spacing: -.03em; }
+.boot-spinner { width: 22px; height: 22px; margin-top: 8px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: boot-spin 700ms linear infinite; }
+.boot-caption { color: var(--muted); font-size: 11px; }
+
 @keyframes message-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes modal-in { from { opacity: 0; transform: translateY(5px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes inbox-alert-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 42%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 @keyframes chat-canvas-in { from { opacity: .6; transform: translateX(10px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes typing-bounce { to { opacity: .4; transform: translateY(-2px); } }
+@keyframes boot-spin { to { transform: rotate(360deg); } }
+@keyframes boot-mark-in { from { opacity: 0; transform: translateY(5px) scale(.92); } to { opacity: 1; transform: translateY(0) scale(1); } }
 
 @media (min-width: 1500px) { .workspace { border-right: 1px solid var(--line); border-left: 1px solid var(--line); } }
 @media (max-width: 760px) {

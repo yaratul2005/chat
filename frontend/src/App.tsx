@@ -117,6 +117,7 @@ export function App() {
   const [reported, setReported] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileLoading, setProfileLoading] = useState(true);
+  const [showLoadingScreen, setShowLoadingScreen] = useState(true);
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [turnstileConfig, setTurnstileConfig] = useState<{ enabled: boolean; site_key?: string } | null>(null);
@@ -140,6 +141,12 @@ export function App() {
   const [reportNote, setReportNote] = useState('');
   const [reportError, setReportError] = useState('');
   const [reportSaving, setReportSaving] = useState(false);
+
+  useEffect(() => {
+    if (profileLoading) return;
+    const timer = window.setTimeout(() => setShowLoadingScreen(false), 220);
+    return () => window.clearTimeout(timer);
+  }, [profileLoading]);
 
   useEffect(() => {
     let disposed = false;
@@ -585,6 +592,13 @@ export function App() {
     {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Thanks for helping keep chat safe</span><h2 id="report-title">Report received</h2><p>Your report has been saved for moderation review. Reports that someone may be under 18 immediately restrict that account pending review.</p><div className="report-actions"><button className="secondary-button" onClick={blockActivePerson}>Block {activePerson.name}</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={submitReport}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><label className="field-label" htmlFor="report-note">Additional details (optional)</label><textarea className="text-field report-note" id="report-note" value={reportNote} onChange={(event) => setReportNote(event.target.value)} maxLength={1000} rows={3} placeholder="Share relevant context" />{reportError && <p className="field-error" role="alert">{reportError}</p>}<button className="primary-button report-submit" type="submit" disabled={reportSaving}>{reportSaving ? 'Sending…' : 'Send report'}</button></form></>}</section></div>}
 
     {notice && <div className="toast" role="status"><Icon name="shield" size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss notification"><Icon name="close" size={15} /></button></div>}
+
+    {showLoadingScreen && <div className={`boot-screen${profileLoading ? '' : ' boot-screen-leaving'}`} role="status" aria-live="polite" aria-hidden={!profileLoading}>
+      <span className="boot-mark" aria-hidden="true"><img src="/strangerchat-mark.png" alt="" /></span>
+      <span className="boot-wordmark">StrangerChat</span>
+      <span className="boot-spinner" aria-hidden="true" />
+      <span className="boot-caption">Getting your space ready…</span>
+    </div>}
   </div>;
 }
 
