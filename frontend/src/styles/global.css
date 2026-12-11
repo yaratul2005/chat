@@ -39,6 +39,30 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .profile-page-heading h1 { margin: 7px 0 4px; font-size: clamp(30px, 5vw, 42px); line-height: 1.1; letter-spacing: -.05em; }
 .profile-page-heading p { margin: 0; color: var(--muted); font-size: 13px; }
 .profile-page-card { padding: clamp(20px, 4vw, 34px); border: 1px solid var(--line); border-radius: 20px; background: var(--surface-raised); }
+.profile-email-section { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+.profile-email-section > div { min-width: 0; flex: 1 1 180px; }
+.profile-email-section h2 { margin: 0; font-size: 14px; }
+.profile-email-section p { margin: 4px 0 0; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+.profile-email-section p strong { color: var(--text); font-weight: 600; }
+.email-status-pill { padding: 5px 9px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); font-size: 9px; font-weight: 650; white-space: nowrap; }
+.email-status-verified { border-color: var(--online); color: var(--online); }
+.profile-edit-area { position: relative; }
+.profile-edit-lock { position: absolute; z-index: 2; inset: 0; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); border-radius: 14px; color: var(--text); background: color-mix(in srgb, var(--surface-raised) 86%, transparent); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; backdrop-filter: blur(2px); }
+.profile-edit-lock svg { width: 32px; height: 32px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.profile-edit-lock:hover { background: color-mix(in srgb, var(--surface-raised) 94%, transparent); }
+.profile-button-disabled { opacity: .5; cursor: not-allowed; }
+.profile-secondary-button:disabled, .profile-text-button:disabled { opacity: .5; cursor: not-allowed; }
+.profile-verification-backdrop { z-index: 300; }
+.profile-verification-modal { position: relative; width: min(100%, 440px); padding: 30px; }
+.profile-verification-modal > .eyebrow { margin-top: 23px; }
+.profile-verification-modal h2 { margin: 8px 0 5px; font-size: clamp(23px, 5vw, 30px); letter-spacing: -.04em; }
+.profile-verification-modal > p:not(.profile-page-error):not(.profile-page-footnote) { margin: 0 0 18px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.profile-verification-icon { width: 46px; height: 46px; display: grid; place-items: center; border-radius: 14px; color: var(--text); background: var(--surface); }
+.profile-verification-icon svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.profile-verification-modal .modal-close svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; }
+.verification-code-field { font-size: 21px; font-weight: 700; letter-spacing: .25em; text-align: center; }
+.profile-verification-modal .profile-form-actions { justify-content: space-between; }
+.profile-verification-modal .profile-form-actions .primary-button { min-height: 44px; }
 .profile-page-loading { min-height: 180px; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--muted); }
 .profile-page-spinner { width: 21px; height: 21px; border: 2px solid var(--line); border-top-color: var(--text); border-radius: 50%; animation: boot-spin 700ms linear infinite; }
 .profile-photo-section { display: flex; align-items: center; gap: 20px; }
@@ -281,6 +305,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .profile-page-content { width: min(calc(100% - 24px), 720px); padding: 28px 0 30px; }
   .profile-page-heading { margin-bottom: 17px; }
   .profile-page-card { padding: 19px 16px; border-radius: 16px; }
+  .profile-email-section { gap: 9px; }
+  .profile-email-section > div { flex-basis: 100%; }
+  .profile-edit-lock { font-size: 11px; }
+  .profile-verification-modal { padding: 26px 20px; }
   .profile-photo-section { align-items: flex-start; gap: 13px; }
   .profile-photo-preview { width: 72px; height: 72px; flex-basis: 72px; font-size: 25px; }
   .profile-photo-copy { min-width: 0; padding-top: 4px; }

@@ -596,7 +596,7 @@ export function App() {
     </main>
 
     <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
-      <button className="mobile-nav-item" onClick={() => setProfileOpen(true)} aria-label="Profile"><Icon name="user" size={21} /></button>
+      <button className="mobile-nav-item" onClick={() => window.location.assign('/profile')} aria-label="Profile"><Icon name="user" size={21} /></button>
       <button className={`mobile-nav-item${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><Icon name="chat" size={21} />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
       <span className="mobile-nav-spacer" aria-hidden="true" />
       <button className="mobile-nav-item" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Icon name="settings" size={21} /></button>

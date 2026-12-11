@@ -16,6 +16,11 @@ use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use getrandom::fill as random_fill;
 use image::{imageops::FilterType, GenericImageView, ImageFormat, ImageReader, Limits};
 use futures_util::TryStreamExt;
+use lettre::{
+    message::{header::ContentType, Mailbox},
+    transport::smtp::authentication::Credentials,
+    AsyncSmtpTransport, AsyncTransport, Message as EmailMessage, Tokio1Executor,
+};
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -54,6 +59,7 @@ struct AppState {
     turnstile_site_key: Option<String>,
     turnstile_secret_key: Option<String>,
     ip_encryption_key: Option<[u8; 32]>,
+    smtp_password: Option<String>,
     http_client: reqwest::Client,
 }
 
@@ -84,6 +90,10 @@ struct ChatState {
 #[derive(Clone)]
 struct StoredSession {
     profile: Profile,
+    email: String,
+    email_verified: bool,
+    email_verification_hash: Option<String>,
+    email_verification_expires_at_ms: Option<i64>,
     ip_hash: String,
     browser_hash: String,
     expires_at: Instant,
@@ -307,6 +317,16 @@ struct UpdateProfileRequest {
     relationship: String,
 }
 
+#[derive(Deserialize)]
+struct RequestEmailVerification {
+    email: String,
+}
+
+#[derive(Deserialize)]
+struct ConfirmEmailVerification {
+    code: String,
+}
+
 fn default_report_status() -> String { "open".to_string() }
 
 #[derive(Debug)]
@@ -378,6 +398,7 @@ impl AppState {
             turnstile_site_key: std::env::var("TURNSTILE_SITE_KEY").ok().filter(|value| !value.trim().is_empty()),
             turnstile_secret_key: std::env::var("TURNSTILE_SECRET_KEY").ok().filter(|value| !value.trim().is_empty()),
             ip_encryption_key: std::env::var("ADMIN_IP_ENCRYPTION_KEY").ok().and_then(|value| decode_hex(&value)).and_then(|bytes| bytes.try_into().ok()),
+            smtp_password: std::env::var("SMTP_PASSWORD").ok().filter(|value| !value.trim().is_empty()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -528,9 +549,18 @@ impl MongoStore {
             profile.busy = false;
             profile.waiting = false;
             let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
+            let email = record.get_str("email").unwrap_or_default().to_ascii_lowercase();
+            let email_verified = record.get_bool("email_verified").unwrap_or(false);
+            let email_verification_hash = record.get_str("email_verification_hash").ok().map(str::to_string);
+            let email_verification_expires_at_ms = record.get_i64("email_verification_expires_at_ms").ok()
+                .or_else(|| record.get_i32("email_verification_expires_at_ms").ok().map(i64::from));
             let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(|date| date.timestamp_millis()) else { continue };
             guard.sessions.insert(token_hash, StoredSession {
                 profile,
+                email,
+                email_verified,
+                email_verification_hash,
+                email_verification_expires_at_ms,
                 ip_hash,
                 browser_hash: record.get_str("browser_hash").unwrap_or_default().to_string(),
                 expires_at: instant_from_epoch_millis(expires_at_ms),
@@ -851,6 +881,9 @@ async fn main() {
         }
     };
     let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, chat_history_dir.clone(), trust_proxy_headers, restricted_ips, Some(mongo.clone()));
+    if state.smtp_password.is_none() {
+        eprintln!("email verification is disabled until SMTP_PASSWORD is configured with the Cloudflare Email Sending API token");
+    }
     if let Err(error) = mongo.load_sessions(&state.inner).await {
         eprintln!("failed to restore active sessions from MongoDB: {error}");
         std::process::exit(1);
@@ -926,6 +959,8 @@ async fn main() {
         .route("/readyz", get(health))
         .route("/api/v1/sessions", post(create_session))
         .route("/api/v1/me", put(update_me).get(get_me).delete(end_session))
+        .route("/api/v1/me/email-verification", post(request_email_verification))
+        .route("/api/v1/me/email-verification/confirm", post(confirm_email_verification))
         .route("/api/v1/me/profile", put(update_profile_details))
         .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
         .route("/api/v1/users", get(list_users))
@@ -1490,6 +1525,10 @@ async fn create_session(
     if let Err(error) = mongo.sessions.insert_one(doc! {
         "_id": token_hash.as_str(),
         "profile": profile_document,
+        "email": "",
+        "email_verified": false,
+        "email_verification_hash": mongodb::bson::Bson::Null,
+        "email_verification_expires_at_ms": mongodb::bson::Bson::Null,
         "ip_hash": request_ip.as_str(),
         "ip_ciphertext": ip_ciphertext,
         "browser_hash": browser_hash.as_str(),
@@ -1510,7 +1549,9 @@ async fn create_session(
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
     guard.sessions.insert(token_hash, StoredSession {
-        profile: profile.clone(), ip_hash: request_ip, browser_hash: browser_hash.clone(),
+        profile: profile.clone(), email: String::new(), email_verified: false,
+        email_verification_hash: None, email_verification_expires_at_ms: None,
+        ip_hash: request_ip, browser_hash: browser_hash.clone(),
         expires_at: now + Duration::from_secs(SESSION_TTL_SECONDS), last_seen: now,
     });
     drop(guard);
@@ -1529,11 +1570,184 @@ async fn create_session(
 async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let profile = authenticated_profile(&headers, &state).await?;
     let token = session_token_from_headers(&headers).ok_or_else(ApiError::unauthorized)?;
+    let token_hash = hash_token(&token);
+    let (email, email_verified) = {
+        let guard = state.inner.lock().await;
+        let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
+        (session.email.clone(), session.email_verified)
+    };
     let secure = if state.secure_cookie { "; Secure" } else { "" };
     let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}{secure}");
-    let mut response = Json(profile).into_response();
+    let mut profile_json = serde_json::to_value(profile).map_err(|_| ApiError::storage_unavailable())?;
+    if let Some(object) = profile_json.as_object_mut() {
+        object.insert("email".to_string(), json!(email));
+        object.insert("email_verified".to_string(), json!(email_verified));
+    }
+    let mut response = Json(profile_json).into_response();
     response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     Ok(response)
+}
+
+async fn request_email_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<RequestEmailVerification>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let email = input.email.trim().to_ascii_lowercase();
+    if email.len() > 254 || email.parse::<Mailbox>().is_err() {
+        return Err(ApiError::bad_request("invalid_email", "Enter a valid email address."));
+    }
+    let smtp_password = state.smtp_password.as_ref().ok_or_else(|| {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "email_unavailable", "Email verification is not configured yet. Please try again later.")
+    })?;
+    {
+        let mut guard = state.inner.lock().await;
+        if !consume_rate_limit(&mut guard, &format!("email-verify:{token_hash}"), 3, Duration::from_secs(15 * 60)) {
+            return Err(ApiError::rate_limited());
+        }
+        let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
+        if session.email_verified && session.email == email {
+            return Ok(Json(json!({ "email": email, "email_verified": true })));
+        }
+    }
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let hour = unix_now() / 3600;
+    let email_bucket = hash_token(&email);
+    if !mongo.consume_signup_limit(&format!("email-verify:{hour}:{email_bucket}"), 3)
+        .await.map_err(|_| ApiError::storage_unavailable())? {
+        return Err(ApiError::rate_limited());
+    }
+
+    let mut code_bytes = [0u8; 4];
+    random_fill(&mut code_bytes).map_err(|_| ApiError::storage_unavailable())?;
+    let code = format!("{:08}", u32::from_le_bytes(code_bytes) % 100_000_000);
+    let hash_code = code.clone();
+    let code_hash = tokio::task::spawn_blocking(move || hash_email_verification_code(&hash_code))
+        .await.map_err(|_| ApiError::storage_unavailable())??;
+    let recipient = email.parse::<Mailbox>().map_err(|_| ApiError::bad_request("invalid_email", "Enter a valid email address."))?;
+    let sender = "StrangerChat <noreply@strangerchat.help>".parse::<Mailbox>()
+        .map_err(|_| ApiError::storage_unavailable())?;
+    let message = EmailMessage::builder().from(sender).to(recipient)
+        .subject("Your StrangerChat verification code")
+        .header(ContentType::TEXT_PLAIN)
+        .body(format!("Your StrangerChat verification code is {code}.\n\nIt expires in 10 minutes. If you did not request this email, you can ignore it."))
+        .map_err(|_| ApiError::storage_unavailable())?;
+    let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay("smtp.mx.cloudflare.net")
+        .map_err(|_| ApiError::storage_unavailable())?
+        .credentials(Credentials::new("api_token".to_string(), smtp_password.clone()))
+        .timeout(Some(Duration::from_secs(15)))
+        .build();
+    mailer.send(message).await.map_err(|error| {
+        eprintln!("Cloudflare SMTP verification email delivery failed: {error:?}");
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "email_delivery_failed", "We could not send the verification email. Check the email address and try again later.")
+    })?;
+
+    let expires_at_ms = unix_now_millis().saturating_add(10 * 60 * 1000);
+    mongo.sessions.update_one(doc! { "_id": &token_hash }, doc! { "$set": {
+        "email": &email,
+        "email_verified": false,
+        "email_verification_hash": &code_hash,
+        "email_verification_expires_at_ms": expires_at_ms,
+    } }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut guard = state.inner.lock().await;
+    let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
+    session.email = email.clone();
+    session.email_verified = false;
+    session.email_verification_hash = Some(code_hash);
+    session.email_verification_expires_at_ms = Some(expires_at_ms);
+    Ok(Json(json!({ "email": email, "email_verified": false, "expires_in_seconds": 600 })))
+}
+
+async fn confirm_email_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ConfirmEmailVerification>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let code = input.code.trim().to_string();
+    if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request("invalid_verification_code", "Enter the eight-digit code from your email."));
+    }
+    let (email, stored_hash, expiry) = {
+        let mut guard = state.inner.lock().await;
+        if !consume_rate_limit(&mut guard, &format!("email-code:{token_hash}"), 8, Duration::from_secs(15 * 60)) {
+            return Err(ApiError::rate_limited());
+        }
+        let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
+        let email = session.email.clone();
+        let hash = session.email_verification_hash.clone().ok_or_else(|| ApiError::bad_request("verification_not_requested", "Request a verification code first."))?;
+        let expiry = session.email_verification_expires_at_ms.unwrap_or_default();
+        (email, hash, expiry)
+    };
+    if expiry <= unix_now_millis() {
+        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
+        return Err(ApiError::bad_request("verification_code_expired", "That code has expired. Request a new one."));
+    }
+    let candidate_hash = stored_hash.clone();
+    let valid = tokio::task::spawn_blocking(move || verify_email_verification_code(&code, &candidate_hash))
+        .await.map_err(|_| ApiError::storage_unavailable())?;
+    if !valid {
+        return Err(ApiError::bad_request("verification_code_invalid", "That code does not match. Check it and try again."));
+    }
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    if mongo.sessions.find_one(doc! { "email": &email, "email_verified": true, "_id": { "$ne": &token_hash } })
+        .await.map_err(|_| ApiError::storage_unavailable())?.is_some() {
+        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
+        return Err(ApiError::new(StatusCode::CONFLICT, "email_already_verified", "This email is already verified on another profile."));
+    }
+    let now = DateTime::now();
+    let result = mongo.sessions.update_one(doc! {
+        "_id": &token_hash,
+        "email": &email,
+        "email_verification_hash": &stored_hash,
+        "email_verification_expires_at_ms": { "$gt": unix_now_millis() },
+    }, doc! { "$set": { "email_verified": true }, "$unset": {
+        "email_verification_hash": "",
+        "email_verification_expires_at_ms": "",
+    } }).await.map_err(|_| ApiError::storage_unavailable())?;
+    if result.matched_count == 0 {
+        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
+        return Err(ApiError::bad_request("verification_code_expired", "That code has expired or was replaced. Request a new one."));
+    }
+    let mut guard = state.inner.lock().await;
+    let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
+    session.email_verified = true;
+    session.email_verification_hash = None;
+    session.email_verification_expires_at_ms = None;
+    Ok(Json(json!({ "email": email, "email_verified": true, "verified_at": now.timestamp_millis() })))
+}
+
+async fn clear_email_verification_code(state: &AppState, token_hash: &str, expected_hash: &str) -> Result<(), ApiError> {
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    mongo.sessions.update_one(doc! { "_id": token_hash, "email_verification_hash": expected_hash }, doc! { "$unset": {
+        "email_verification_hash": "",
+        "email_verification_expires_at_ms": "",
+    } }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut guard = state.inner.lock().await;
+    if let Some(session) = guard.sessions.get_mut(token_hash) {
+        if session.email_verification_hash.as_deref() == Some(expected_hash) {
+            session.email_verification_hash = None;
+            session.email_verification_expires_at_ms = None;
+        }
+    }
+    Ok(())
+}
+
+fn hash_email_verification_code(code: &str) -> Result<String, ApiError> {
+    let mut salt_bytes = [0u8; 16];
+    random_fill(&mut salt_bytes).map_err(|_| ApiError::storage_unavailable())?;
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| ApiError::storage_unavailable())?;
+    Argon2::default().hash_password(code.as_bytes(), &salt).map(|hash| hash.to_string())
+        .map_err(|_| ApiError::storage_unavailable())
+}
+
+fn verify_email_verification_code(code: &str, stored_hash: &str) -> bool {
+    let Ok(parsed_hash) = PasswordHash::new(stored_hash) else { return false };
+    Argon2::default().verify_password(code.as_bytes(), &parsed_hash).is_ok()
 }
 
 async fn update_profile_details(
@@ -1679,6 +1893,9 @@ async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Pr
     let previous = {
         let mut guard = state.inner.lock().await;
         let session = guard.sessions.get_mut(token_hash).ok_or_else(ApiError::unauthorized)?;
+        if !session.email_verified {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "email_verification_required", "Verify your email address before changing profile details."));
+        }
         if session.profile.username != profile.username || session.profile.age != profile.age || session.profile.gender != profile.gender {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "profile_fields_locked", "Username, age, and gender cannot be changed after account creation."));
         }
