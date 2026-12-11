@@ -5,7 +5,7 @@ edition = "2021"
 description = "High-concurrency Rust WebSocket & matchmaking server for strangerchat.help"
 
 [dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 argon2 = "0.5"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -18,3 +18,4 @@ futures-util = "0.3"
 rpassword = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 chacha20poly1305 = "0.11.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

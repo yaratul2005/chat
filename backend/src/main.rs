@@ -1,10 +1,10 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, DefaultBodyLimit, Path, Query, State,
+        ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State,
     },
     http::{
-        header::{CACHE_CONTROL, COOKIE, ORIGIN, SET_COOKIE},
+        header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE},
         HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -14,6 +14,7 @@ use axum::{
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
 use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use getrandom::fill as random_fill;
+use image::{imageops::FilterType, GenericImageView, ImageFormat, ImageReader, Limits};
 use futures_util::TryStreamExt;
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ type ClientId = u64;
 type UserId = u64;
 type Tx = mpsc::Sender<ServerEvent>;
 const SESSION_TTL_SECONDS: u64 = 29 * 24 * 60 * 60;
+const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -44,6 +46,7 @@ struct AppState {
     public_hostname: String,
     reports_path: Arc<PathBuf>,
     chat_history_dir: Arc<PathBuf>,
+    profile_avatar_dir: Arc<PathBuf>,
     chat_history_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     mongo: Option<Arc<MongoStore>>,
     admin_username: Option<String>,
@@ -91,6 +94,14 @@ struct StoredSession {
 struct Profile {
     id: UserId,
     username: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    bio: String,
+    #[serde(default)]
+    relationship: String,
+    #[serde(default)]
+    avatar_version: u64,
     age: u8,
     gender: String,
     country: String,
@@ -289,6 +300,13 @@ struct AdminRestrictionRequest {
     reason: String,
 }
 
+#[derive(Deserialize)]
+struct UpdateProfileRequest {
+    display_name: String,
+    bio: String,
+    relationship: String,
+}
+
 fn default_report_status() -> String { "open".to_string() }
 
 #[derive(Debug)]
@@ -340,6 +358,9 @@ impl AppState {
         chat_state.restricted_ips = restricted_ips;
         let public_hostname = public_origin.split_once("://").map(|(_, host)| host).unwrap_or(&public_origin)
             .split('/').next().unwrap_or_default().split(':').next().unwrap_or_default().to_ascii_lowercase();
+        let profile_avatar_dir = std::env::var_os("PROFILE_AVATAR_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            reports_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("data")).join("profile-avatars")
+        });
         Self {
             next_client_id: Arc::new(AtomicU64::new(1)),
             inner: Arc::new(Mutex::new(chat_state)),
@@ -349,6 +370,7 @@ impl AppState {
             public_hostname,
             reports_path: Arc::new(reports_path),
             chat_history_dir: Arc::new(chat_history_dir),
+            profile_avatar_dir: Arc::new(profile_avatar_dir),
             chat_history_locks: Arc::new(Mutex::new(HashMap::new())),
             mongo,
             admin_username: std::env::var("ADMIN_USERNAME").ok().filter(|value| !value.trim().is_empty()),
@@ -698,6 +720,29 @@ async fn cleanup_chat_history_files(history_dir: &PathBuf, locks: Option<&Mutex<
     Ok(())
 }
 
+async fn cleanup_profile_avatars(mongo: &MongoStore, avatar_dir: &PathBuf) -> Result<(), String> {
+    tokio::fs::create_dir_all(avatar_dir).await.map_err(|error| error.to_string())?;
+    let mut referenced_files = HashSet::new();
+    let mut cursor = mongo.sessions.find(doc! { "expires_at": { "$gt": DateTime::now() } })
+        .projection(doc! { "profile.id": 1, "profile.avatar_version": 1 }).await.map_err(|error| error.to_string())?;
+    while let Some(record) = cursor.try_next().await.map_err(|error| error.to_string())? {
+        let Some(profile) = record.get_document("profile").ok() else { continue };
+        let user_id = profile.get_i64("id").ok().or_else(|| profile.get_i32("id").ok().map(i64::from)).unwrap_or_default();
+        let version = profile.get_i64("avatar_version").ok().or_else(|| profile.get_i32("avatar_version").ok().map(i64::from)).unwrap_or_default();
+        if user_id > 0 && version > 0 { referenced_files.insert(format!("{user_id}-{version}.jpg")); }
+    }
+    let mut entries = tokio::fs::read_dir(avatar_dir).await.map_err(|error| error.to_string())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
+        if !entry.file_type().await.map_err(|error| error.to_string())?.is_file() { continue; }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if referenced_files.contains(&file_name) { continue; }
+        let metadata = entry.metadata().await.map_err(|error| error.to_string())?;
+        let age = metadata.modified().ok().and_then(|modified| SystemTime::now().duration_since(modified).ok()).unwrap_or_default();
+        if age >= Duration::from_secs(60 * 60) { tokio::fs::remove_file(entry.path()).await.map_err(|error| error.to_string())?; }
+    }
+    Ok(())
+}
+
 async fn remove_user_chat_history_files(history_dir: &PathBuf, locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>, user_id: UserId) -> Result<(), String> {
     let mut entries = match tokio::fs::read_dir(history_dir).await {
         Ok(entries) => entries,
@@ -831,15 +876,31 @@ async fn main() {
             if let Err(error) = cleanup_chat_history_files(&cleanup_dir, Some(cleanup_locks.as_ref())).await { eprintln!("chat-history cleanup failed: {error}"); }
         }
     });
+    let avatar_cleanup_dir = state.profile_avatar_dir.clone();
+    let avatar_cleanup_mongo = mongo.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            interval.tick().await;
+            if let Err(error) = cleanup_profile_avatars(&avatar_cleanup_mongo, &avatar_cleanup_dir).await {
+                eprintln!("profile-avatar cleanup failed: {error}");
+            }
+        }
+    });
     let static_dir = std::env::var("STATIC_DIR").unwrap_or_else(|_| "../frontend/dist".to_string());
     let index_file = format!("{static_dir}/index.html");
     let home_file = format!("{static_dir}/Home/index.html");
-    let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_file));
+    let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_file.clone()));
+    let avatar_upload_route: Router<AppState> = Router::new()
+        .route("/api/v1/me/avatar", post(upload_profile_avatar).delete(delete_profile_avatar))
+        .route_layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 64 * 1024));
 
     let app = Router::new()
         .route_service("/", ServeFile::new(home_file.clone()))
         .route_service("/Home", ServeFile::new(home_file.clone()))
         .route_service("/Home/", ServeFile::new(home_file))
+        .route_service("/profile", ServeFile::new(index_file.clone()))
+        .route_service("/profile/", ServeFile::new(index_file.clone()))
         .route_service("/about", ServeFile::new(format!("{static_dir}/about.html")))
         .route_service("/privacy", ServeFile::new(format!("{static_dir}/privacy.html")))
         .route_service("/terms", ServeFile::new(format!("{static_dir}/terms.html")))
@@ -865,6 +926,8 @@ async fn main() {
         .route("/readyz", get(health))
         .route("/api/v1/sessions", post(create_session))
         .route("/api/v1/me", put(update_me).get(get_me).delete(end_session))
+        .route("/api/v1/me/profile", put(update_profile_details))
+        .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
         .route("/api/v1/users", get(list_users))
         .route("/api/v1/inbox", get(list_inbox))
         .route("/api/v1/chats/{peer_id}/messages", get(list_chat_messages))
@@ -884,6 +947,7 @@ async fn main() {
         .route("/api/v1/admin/audit", get(admin_audit_log))
         .route("/api/v1/security/turnstile", get(turnstile_config))
         .route("/ws", get(ws_handler))
+        .merge(avatar_upload_route)
         .fallback_service(spa_service)
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(state);
@@ -1083,9 +1147,18 @@ async fn admin_delete_user(State(state): State<AppState>, headers: HeaderMap, Pa
     if !session_exists {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "user_not_found", "That user profile could not be found."));
     }
+    let avatar_versions = {
+        let guard = state.inner.lock().await;
+        guard.sessions.values().filter(|session| session.profile.id == user_id && session.profile.avatar_version > 0)
+            .map(|session| session.profile.avatar_version).collect::<HashSet<_>>()
+    };
 
     mongo.sessions.delete_many(doc! { "profile.id": user_id as i64 }).await.map_err(|_| ApiError::storage_unavailable())?;
     mongo.moderation_restrictions.delete_one(doc! { "_id": user_id.to_string() }).await.map_err(|_| ApiError::storage_unavailable())?;
+    for version in avatar_versions {
+        let path = state.profile_avatar_dir.join(format!("{user_id}-{version}.jpg"));
+        let _ = tokio::fs::remove_file(path).await;
+    }
 
     let mut guard = state.inner.lock().await;
     guard.sessions.retain(|_, session| session.profile.id != user_id);
@@ -1410,7 +1483,7 @@ async fn create_session(
 
     let now = Instant::now();
     let country = request_country(&headers, &state);
-    let profile = Profile { id: user_id, username, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
+    let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
     let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     let ip_ciphertext = state.ip_encryption_key.as_ref().and_then(|key| encrypt_ip(&request_ip_address, key));
@@ -1463,6 +1536,167 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
+async fn update_profile_details(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateProfileRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let display_name = input.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 40 || display_name.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid_display_name", "Display name must be 1–40 characters and cannot contain control characters."));
+    }
+    let bio = input.bio.trim();
+    if bio.chars().count() > 180 || bio.chars().any(|character| character.is_control() && character != '\n' && character != '\t') {
+        return Err(ApiError::bad_request("invalid_bio", "Bio must be 180 characters or fewer."));
+    }
+    let relationship = match input.relationship.trim().to_ascii_lowercase().as_str() {
+        "single" => "Single", "taken" => "Taken", "complicated" => "Complicated",
+        _ => return Err(ApiError::bad_request("invalid_relationship", "Choose Single, Taken, or Complicated.")),
+    };
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let mut profile = authenticated_profile(&headers, &state).await?;
+    profile.display_name = display_name.to_string();
+    profile.bio = bio.to_string();
+    profile.relationship = relationship.to_string();
+    persist_session_profile(&state, &token_hash, profile.clone()).await?;
+    Ok(Json(json!({ "user": profile })))
+}
+
+async fn upload_profile_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let current = authenticated_profile(&headers, &state).await?;
+    {
+        let mut guard = state.inner.lock().await;
+        if !consume_rate_limit(&mut guard, &format!("avatar:{}", current.id), 4, Duration::from_secs(60)) {
+            return Err(ApiError::rate_limited());
+        }
+    }
+    let mut image_bytes = None;
+    let mut mime_type = String::new();
+    while let Some(field) = multipart.next_field().await.map_err(|_| ApiError::bad_request("invalid_avatar", "Could not read the uploaded image."))? {
+        if field.name() != Some("avatar") { continue; }
+        mime_type = field.content_type().unwrap_or_default().to_ascii_lowercase();
+        let bytes = field.bytes().await.map_err(|_| ApiError::bad_request("invalid_avatar", "Could not read the uploaded image."))?;
+        if bytes.is_empty() || bytes.len() >= MAX_AVATAR_BYTES {
+            return Err(ApiError::bad_request("avatar_too_large", "Choose an image smaller than 2 MB."));
+        }
+        image_bytes = Some(bytes.to_vec());
+        break;
+    }
+    let image_bytes = image_bytes.ok_or_else(|| ApiError::bad_request("avatar_required", "Choose an image to upload."))?;
+    let mut reader = ImageReader::new(std::io::Cursor::new(image_bytes.as_slice())).with_guessed_format()
+        .map_err(|_| ApiError::bad_request("invalid_avatar", "Choose a valid JPEG, PNG, or WebP image."))?;
+    let format = reader.format().ok_or_else(|| ApiError::bad_request("invalid_avatar", "Choose a valid JPEG, PNG, or WebP image."))?;
+    let expected_mime = match format {
+        ImageFormat::Jpeg => "image/jpeg", ImageFormat::Png => "image/png", ImageFormat::WebP => "image/webp",
+        _ => return Err(ApiError::bad_request("invalid_avatar", "Only JPEG, PNG, or WebP images are supported.")),
+    };
+    if mime_type != expected_mime && !(format == ImageFormat::Jpeg && mime_type == "image/jpg") {
+        return Err(ApiError::bad_request("invalid_avatar", "The uploaded file type does not match the image."));
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| ApiError::bad_request("invalid_avatar", "That image could not be decoded."))?;
+    let (width, height) = decoded.dimensions();
+    if u64::from(width) * u64::from(height) > 16_000_000 {
+        return Err(ApiError::bad_request("invalid_avatar", "Choose an image with 16 megapixels or fewer."));
+    }
+    let resized = decoded.resize(512, 512, FilterType::Lanczos3);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 84).encode_image(&resized)
+        .map_err(|_| ApiError::bad_request("invalid_avatar", "That image could not be processed."))?;
+
+    let version = current.avatar_version.saturating_add(1).max(1);
+    let file_path = state.profile_avatar_dir.join(format!("{}-{version}.jpg", current.id));
+    tokio::fs::create_dir_all(state.profile_avatar_dir.as_ref()).await.map_err(|_| ApiError::storage_unavailable())?;
+    tokio::fs::write(&file_path, jpeg).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut updated = current.clone();
+    updated.avatar_version = version;
+    if let Err(error) = persist_session_profile(&state, &token_hash, updated.clone()).await {
+        let _ = tokio::fs::remove_file(file_path).await;
+        return Err(error);
+    }
+    if current.avatar_version > 0 {
+        let previous_path = state.profile_avatar_dir.join(format!("{}-{}.jpg", current.id, current.avatar_version));
+        let _ = tokio::fs::remove_file(previous_path).await;
+    }
+    Ok(Json(json!({ "user": updated })))
+}
+
+async fn delete_profile_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let current = authenticated_profile(&headers, &state).await?;
+    let mut updated = current.clone();
+    updated.avatar_version = 0;
+    persist_session_profile(&state, &token_hash, updated.clone()).await?;
+    if current.avatar_version > 0 {
+        let path = state.profile_avatar_dir.join(format!("{}-{}.jpg", current.id, current.avatar_version));
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(Json(json!({ "user": updated })))
+}
+
+async fn get_profile_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<UserId>,
+) -> Result<Response, ApiError> {
+    let current = authenticated_profile(&headers, &state).await?;
+    let target = {
+        let guard = state.inner.lock().await;
+        if guard.blocks.contains(&(current.id, user_id)) || guard.blocks.contains(&(user_id, current.id)) {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "avatar_not_found", "That profile image is unavailable."));
+        }
+        profile_for_user(&guard, user_id)
+    }.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "avatar_not_found", "That profile image is unavailable."))?;
+    if target.avatar_version == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "avatar_not_found", "That profile image is unavailable."));
+    }
+    let path = state.profile_avatar_dir.join(format!("{}-{}.jpg", target.id, target.avatar_version));
+    let image = tokio::fs::read(path).await.map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "avatar_not_found", "That profile image is unavailable."))?;
+    let mut response = image.into_response();
+    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    Ok(response)
+}
+
+async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Profile) -> Result<(), ApiError> {
+    let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let previous = {
+        let mut guard = state.inner.lock().await;
+        let session = guard.sessions.get_mut(token_hash).ok_or_else(ApiError::unauthorized)?;
+        if session.profile.username != profile.username || session.profile.age != profile.age || session.profile.gender != profile.gender {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "profile_fields_locked", "Username, age, and gender cannot be changed after account creation."));
+        }
+        let previous = session.profile.clone();
+        session.profile = profile.clone();
+        previous
+    };
+    let result = mongo.sessions.update_one(doc! { "_id": token_hash }, doc! { "$set": { "profile": profile_document } }).await;
+    if !result.is_ok() || result.as_ref().ok().is_some_and(|value| value.matched_count == 0) {
+        let mut guard = state.inner.lock().await;
+        if let Some(session) = guard.sessions.get_mut(token_hash) { session.profile = previous; }
+        return Err(ApiError::storage_unavailable());
+    }
+    let mut guard = state.inner.lock().await;
+    broadcast_presence(&mut guard);
+    Ok(())
+}
+
 async fn update_me(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1479,11 +1713,12 @@ async fn update_me(
     let mut guard = state.inner.lock().await;
     let current_session = guard.sessions.get(&token_hash).cloned().ok_or_else(ApiError::unauthorized)?;
     let current = current_session.profile.clone();
+    if input.age != current.age || gender != current.gender {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "profile_fields_locked", "Username, age, and gender cannot be changed after account creation."));
+    }
     let username = immutable_username(&current.username, input.username.as_deref())?;
     let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
     session.profile.username = username;
-    session.profile.age = input.age;
-    session.profile.gender = gender.to_string();
     session.last_seen = Instant::now();
     session.expires_at = session.last_seen + Duration::from_secs(SESSION_TTL_SECONDS);
     let profile = session.profile.clone();

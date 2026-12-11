@@ -22,3 +22,4 @@ moderation-reports.jsonl
 **/chat-history/
 .vscode/
 .idea/
+**/profile-avatars/

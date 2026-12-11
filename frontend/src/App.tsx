@@ -5,11 +5,12 @@ import TurnstileWidget from './components/TurnstileWidget';
 type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them'; time: string; read?: boolean };
 type Person = {
-  id: number; name: string; age: number; gender: Gender; country: string; countryCode: string;
+  id: number; name: string; username: string; age: number; gender: Gender; country: string; countryCode: string; bio: string; relationship: string;
+  avatarVersion: number;
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
-type ServerProfile = { id: number; username: string; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean };
+type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean };
 
 async function readApiJson<T>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
@@ -25,7 +26,7 @@ async function readApiJson<T>(response: Response): Promise<T> {
 function toPerson(profile: ServerProfile): Person {
   const country = profile.country === 'ZZ' ? undefined : emojiFlags.countryCode(profile.country);
   return {
-    id: profile.id, name: profile.username, age: profile.age, gender: profile.gender,
+    id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
     online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: 0, messages: [],
   };
@@ -79,8 +80,8 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
 }
 
-function Avatar({ person, small = false }: { person: Pick<Person, 'name' | 'color' | 'online'>; small?: boolean }) {
-  return <span className={`avatar avatar-${person.color}${small ? ' avatar-small' : ''}`} aria-hidden="true">{person.name.slice(0, 1)}{!small && <i className={person.online ? 'presence online' : 'presence'} />}</span>;
+function Avatar({ person, small = false }: { person: Pick<Person, 'id' | 'name' | 'color' | 'online' | 'avatarVersion'>; small?: boolean }) {
+  return <span className={`avatar avatar-${person.color}${small ? ' avatar-small' : ''}`} aria-hidden="true">{person.avatarVersion > 0 ? <img src={`/api/v1/users/${person.id}/avatar?v=${person.avatarVersion}`} alt="" /> : person.name.slice(0, 1)}{!small && <i className={person.online ? 'presence online' : 'presence'} />}</span>;
 }
 
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
@@ -92,6 +93,7 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
       <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online && !person.busy ? 'presence-label is-online' : 'presence-label'}>{person.busy ? 'In a chat' : person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
+    {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
   </button>;
 }
@@ -300,10 +302,18 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('profile_updated') !== '1') return;
+    url.searchParams.delete('profile_updated');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    setNotice('Profile updated.');
+  }, []);
+
   const directoryPeople = filterInbox ? people : onlinePeople;
   const selectedPerson = directoryPeople.find((person) => person.id === activeId) ?? directoryPeople[0] ?? {
-    id: 0, name: 'StrangerChat', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', online: false, busy: false, waiting: false,
-    color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
+    id: 0, name: 'StrangerChat', username: '', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', bio: '', relationship: '', online: false, busy: false, waiting: false,
+    avatarVersion: 0, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
   const activePerson: Person = directChatOpen
     ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: chatStatus === 'connected' }
@@ -540,11 +550,11 @@ export function App() {
       </nav>
       <div className="rail-bottom">
         <button className="rail-button theme-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /><span>Theme</span></button>
-        <button className="profile-avatar" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button>
+        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionUser?.avatar_version ? <img src={`/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
       </div>
       <div className="rail-mobile-actions">
         <button className="icon-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /></button>
-        <button className="profile-avatar" onClick={() => setProfileOpen(true)} aria-label="Edit your profile">{profileName ? profileName[0].toUpperCase() : 'Y'}</button>
+        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionUser?.avatar_version ? <img src={`/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
       </div>
     </aside>
 
