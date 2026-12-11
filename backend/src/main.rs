@@ -16,11 +16,7 @@ use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use getrandom::fill as random_fill;
 use image::{imageops::FilterType, GenericImageView, ImageFormat, ImageReader, Limits};
 use futures_util::TryStreamExt;
-use lettre::{
-    message::{header::ContentType, Mailbox},
-    transport::smtp::authentication::Credentials,
-    AsyncSmtpTransport, AsyncTransport, Message as EmailMessage, Tokio1Executor,
-};
+use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +44,7 @@ struct AppState {
     allowed_origins: Arc<HashSet<String>>,
     secure_cookie: bool,
     trust_proxy_headers: bool,
+    public_origin: String,
     public_hostname: String,
     reports_path: Arc<PathBuf>,
     chat_history_dir: Arc<PathBuf>,
@@ -59,7 +56,8 @@ struct AppState {
     turnstile_site_key: Option<String>,
     turnstile_secret_key: Option<String>,
     ip_encryption_key: Option<[u8; 32]>,
-    smtp_password: Option<String>,
+    google_client_id: Option<String>,
+    google_client_secret: Option<String>,
     http_client: reqwest::Client,
 }
 
@@ -85,15 +83,20 @@ struct ChatState {
     restricted_users: HashSet<UserId>,
     restricted_ips: HashMap<String, u64>,
     rate_windows: HashMap<String, VecDeque<Instant>>,
+    google_oauth_states: HashMap<String, GoogleOAuthState>,
+}
+
+struct GoogleOAuthState {
+    session_hash: String,
+    nonce: String,
+    expires_at: Instant,
 }
 
 #[derive(Clone)]
 struct StoredSession {
     profile: Profile,
     email: String,
-    email_verified: bool,
-    email_verification_hash: Option<String>,
-    email_verification_expires_at_ms: Option<i64>,
+    google_sub: Option<String>,
     ip_hash: String,
     browser_hash: String,
     expires_at: Instant,
@@ -317,16 +320,6 @@ struct UpdateProfileRequest {
     relationship: String,
 }
 
-#[derive(Deserialize)]
-struct RequestEmailVerification {
-    email: String,
-}
-
-#[derive(Deserialize)]
-struct ConfirmEmailVerification {
-    code: String,
-}
-
 fn default_report_status() -> String { "open".to_string() }
 
 #[derive(Debug)]
@@ -387,6 +380,7 @@ impl AppState {
             allowed_origins: Arc::new(allowed_origins),
             secure_cookie: public_origin.starts_with("https://"),
             trust_proxy_headers,
+            public_origin: public_origin.clone(),
             public_hostname,
             reports_path: Arc::new(reports_path),
             chat_history_dir: Arc::new(chat_history_dir),
@@ -398,7 +392,8 @@ impl AppState {
             turnstile_site_key: std::env::var("TURNSTILE_SITE_KEY").ok().filter(|value| !value.trim().is_empty()),
             turnstile_secret_key: std::env::var("TURNSTILE_SECRET_KEY").ok().filter(|value| !value.trim().is_empty()),
             ip_encryption_key: std::env::var("ADMIN_IP_ENCRYPTION_KEY").ok().and_then(|value| decode_hex(&value)).and_then(|bytes| bytes.try_into().ok()),
-            smtp_password: std::env::var("SMTP_PASSWORD").ok().filter(|value| !value.trim().is_empty()),
+            google_client_id: std::env::var("GOOGLE_CLIENT_ID").ok().filter(|value| !value.trim().is_empty()),
+            google_client_secret: std::env::var("GOOGLE_CLIENT_SECRET").ok().filter(|value| !value.trim().is_empty()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -448,6 +443,9 @@ impl MongoStore {
     async fn initialize(&self) -> mongodb::error::Result<()> {
         self.database.run_command(doc! { "ping": 1 }).await?;
         self.sessions.delete_many(doc! { "expires_at": { "$lte": DateTime::now() } }).await?;
+        self.sessions.update_many(doc! { "google_sub": { "$exists": false } }, doc! { "$unset": {
+            "email": "", "email_verified": "", "email_verification_hash": "", "email_verification_expires_at_ms": "",
+        } }).await?;
         for (collection, name) in [
             ("sessions", "sessions_expiry_ttl"),
             ("signup_limits", "signup_limits_expiry_ttl"),
@@ -462,6 +460,10 @@ impl MongoStore {
         self.database.run_command(doc! {
             "createIndexes": "sessions",
             "indexes": [{ "key": { "profile.username": 1 }, "name": "sessions_username_unique", "unique": true }]
+        }).await?;
+        self.database.run_command(doc! {
+            "createIndexes": "sessions",
+            "indexes": [{ "key": { "google_sub": 1 }, "name": "sessions_google_sub_unique", "unique": true, "sparse": true }]
         }).await?;
         self.database.run_command(doc! {
             "createIndexes": "chat_history",
@@ -550,17 +552,12 @@ impl MongoStore {
             profile.waiting = false;
             let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
             let email = record.get_str("email").unwrap_or_default().to_ascii_lowercase();
-            let email_verified = record.get_bool("email_verified").unwrap_or(false);
-            let email_verification_hash = record.get_str("email_verification_hash").ok().map(str::to_string);
-            let email_verification_expires_at_ms = record.get_i64("email_verification_expires_at_ms").ok()
-                .or_else(|| record.get_i32("email_verification_expires_at_ms").ok().map(i64::from));
+            let google_sub = record.get_str("google_sub").ok().map(str::to_string);
             let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(|date| date.timestamp_millis()) else { continue };
             guard.sessions.insert(token_hash, StoredSession {
                 profile,
                 email,
-                email_verified,
-                email_verification_hash,
-                email_verification_expires_at_ms,
+                google_sub,
                 ip_hash,
                 browser_hash: record.get_str("browser_hash").unwrap_or_default().to_string(),
                 expires_at: instant_from_epoch_millis(expires_at_ms),
@@ -881,8 +878,8 @@ async fn main() {
         }
     };
     let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, chat_history_dir.clone(), trust_proxy_headers, restricted_ips, Some(mongo.clone()));
-    if state.smtp_password.is_none() {
-        eprintln!("email verification is disabled until SMTP_PASSWORD is configured with the Cloudflare Email Sending API token");
+    if state.google_client_id.is_none() || state.google_client_secret.is_none() {
+        eprintln!("Google profile verification is disabled until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured");
     }
     if let Err(error) = mongo.load_sessions(&state.inner).await {
         eprintln!("failed to restore active sessions from MongoDB: {error}");
@@ -959,8 +956,8 @@ async fn main() {
         .route("/readyz", get(health))
         .route("/api/v1/sessions", post(create_session))
         .route("/api/v1/me", put(update_me).get(get_me).delete(end_session))
-        .route("/api/v1/me/email-verification", post(request_email_verification))
-        .route("/api/v1/me/email-verification/confirm", post(confirm_email_verification))
+        .route("/api/v1/auth/google/start", get(google_oauth_start))
+        .route("/api/v1/auth/google/callback", get(google_oauth_callback))
         .route("/api/v1/me/profile", put(update_profile_details))
         .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
         .route("/api/v1/users", get(list_users))
@@ -1525,10 +1522,6 @@ async fn create_session(
     if let Err(error) = mongo.sessions.insert_one(doc! {
         "_id": token_hash.as_str(),
         "profile": profile_document,
-        "email": "",
-        "email_verified": false,
-        "email_verification_hash": mongodb::bson::Bson::Null,
-        "email_verification_expires_at_ms": mongodb::bson::Bson::Null,
         "ip_hash": request_ip.as_str(),
         "ip_ciphertext": ip_ciphertext,
         "browser_hash": browser_hash.as_str(),
@@ -1549,8 +1542,7 @@ async fn create_session(
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
     guard.sessions.insert(token_hash, StoredSession {
-        profile: profile.clone(), email: String::new(), email_verified: false,
-        email_verification_hash: None, email_verification_expires_at_ms: None,
+        profile: profile.clone(), email: String::new(), google_sub: None,
         ip_hash: request_ip, browser_hash: browser_hash.clone(),
         expires_at: now + Duration::from_secs(SESSION_TTL_SECONDS), last_seen: now,
     });
@@ -1571,17 +1563,17 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     let profile = authenticated_profile(&headers, &state).await?;
     let token = session_token_from_headers(&headers).ok_or_else(ApiError::unauthorized)?;
     let token_hash = hash_token(&token);
-    let (email, email_verified) = {
+    let (email, google_linked) = {
         let guard = state.inner.lock().await;
         let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
-        (session.email.clone(), session.email_verified)
+        (session.email.clone(), session.google_sub.is_some())
     };
     let secure = if state.secure_cookie { "; Secure" } else { "" };
     let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}{secure}");
     let mut profile_json = serde_json::to_value(profile).map_err(|_| ApiError::storage_unavailable())?;
     if let Some(object) = profile_json.as_object_mut() {
         object.insert("email".to_string(), json!(email));
-        object.insert("email_verified".to_string(), json!(email_verified));
+        object.insert("google_linked".to_string(), json!(google_linked));
     }
     let mut response = Json(profile_json).into_response();
     response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
@@ -1589,165 +1581,205 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
-async fn request_email_verification(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<RequestEmailVerification>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    ensure_origin(&headers, &state)?;
-    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
-    let email = input.email.trim().to_ascii_lowercase();
-    if email.len() > 254 || email.parse::<Mailbox>().is_err() {
-        return Err(ApiError::bad_request("invalid_email", "Enter a valid email address."));
-    }
-    let smtp_password = state.smtp_password.as_ref().ok_or_else(|| {
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "email_unavailable", "Email verification is not configured yet. Please try again later.")
-    })?;
+#[derive(Deserialize)]
+struct GoogleCallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GoogleTokenResponse {
+    id_token: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleIdClaims {
+    iss: String,
+    aud: String,
+    exp: u64,
+    sub: String,
+    email: String,
+    email_verified: bool,
+    nonce: String,
+}
+
+async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (Some(client_id), Some(_)) = (state.google_client_id.as_ref(), state.google_client_secret.as_ref()) else {
+        return google_oauth_redirect(&state, "not_configured");
+    };
+    let Some(session_hash) = bound_session_hash(&headers, &state).await else {
+        return google_oauth_redirect(&state, "session_expired");
+    };
     {
         let mut guard = state.inner.lock().await;
-        if !consume_rate_limit(&mut guard, &format!("email-verify:{token_hash}"), 3, Duration::from_secs(15 * 60)) {
-            return Err(ApiError::rate_limited());
-        }
-        let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
-        if session.email_verified && session.email == email {
-            return Ok(Json(json!({ "email": email, "email_verified": true })));
+        if !consume_rate_limit(&mut guard, &format!("google-oauth:{session_hash}"), 5, Duration::from_secs(15 * 60)) {
+            return google_oauth_redirect(&state, "try_again");
         }
     }
-    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
-    let hour = unix_now() / 3600;
-    let email_bucket = hash_token(&email);
-    if !mongo.consume_signup_limit(&format!("email-verify:{hour}:{email_bucket}"), 3)
-        .await.map_err(|_| ApiError::storage_unavailable())? {
-        return Err(ApiError::rate_limited());
+    let Ok(oauth_state) = random_secret_hex() else { return google_oauth_redirect(&state, "try_again") };
+    let Ok(nonce) = random_secret_hex() else { return google_oauth_redirect(&state, "try_again") };
+    {
+        let mut guard = state.inner.lock().await;
+        guard.google_oauth_states.retain(|_, value| value.expires_at > Instant::now());
+        guard.google_oauth_states.insert(oauth_state.clone(), GoogleOAuthState {
+            session_hash,
+            nonce: nonce.clone(),
+            expires_at: Instant::now() + Duration::from_secs(10 * 60),
+        });
     }
-
-    let mut code_bytes = [0u8; 4];
-    random_fill(&mut code_bytes).map_err(|_| ApiError::storage_unavailable())?;
-    let code = format!("{:08}", u32::from_le_bytes(code_bytes) % 100_000_000);
-    let hash_code = code.clone();
-    let code_hash = tokio::task::spawn_blocking(move || hash_email_verification_code(&hash_code))
-        .await.map_err(|_| ApiError::storage_unavailable())??;
-    let recipient = email.parse::<Mailbox>().map_err(|_| ApiError::bad_request("invalid_email", "Enter a valid email address."))?;
-    let sender = "StrangerChat <noreply@strangerchat.help>".parse::<Mailbox>()
-        .map_err(|_| ApiError::storage_unavailable())?;
-    let message = EmailMessage::builder().from(sender).to(recipient)
-        .subject("Your StrangerChat verification code")
-        .header(ContentType::TEXT_PLAIN)
-        .body(format!("Your StrangerChat verification code is {code}.\n\nIt expires in 10 minutes. If you did not request this email, you can ignore it."))
-        .map_err(|_| ApiError::storage_unavailable())?;
-    let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay("smtp.mx.cloudflare.net")
-        .map_err(|_| ApiError::storage_unavailable())?
-        .credentials(Credentials::new("api_token".to_string(), smtp_password.clone()))
-        .timeout(Some(Duration::from_secs(15)))
-        .build();
-    mailer.send(message).await.map_err(|error| {
-        eprintln!("Cloudflare SMTP verification email delivery failed: {error:?}");
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "email_delivery_failed", "We could not send the verification email. Check the email address and try again later.")
-    })?;
-
-    let expires_at_ms = unix_now_millis().saturating_add(10 * 60 * 1000);
-    mongo.sessions.update_one(doc! { "_id": &token_hash }, doc! { "$set": {
-        "email": &email,
-        "email_verified": false,
-        "email_verification_hash": &code_hash,
-        "email_verification_expires_at_ms": expires_at_ms,
-    } }).await.map_err(|_| ApiError::storage_unavailable())?;
-    let mut guard = state.inner.lock().await;
-    let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
-    session.email = email.clone();
-    session.email_verified = false;
-    session.email_verification_hash = Some(code_hash);
-    session.email_verification_expires_at_ms = Some(expires_at_ms);
-    Ok(Json(json!({ "email": email, "email_verified": false, "expires_in_seconds": 600 })))
+    let callback = format!("{}/api/v1/auth/google/callback", state.public_origin.trim_end_matches('/'));
+    let mut authorize_url = match url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
+        Ok(url) => url,
+        Err(_) => return google_oauth_redirect(&state, "try_again"),
+    };
+    authorize_url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &callback)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "openid email")
+        .append_pair("state", &oauth_state)
+        .append_pair("nonce", &nonce)
+        .append_pair("prompt", "select_account");
+    let mut response = (StatusCode::FOUND, [(axum::http::header::LOCATION, authorize_url.to_string())]).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if let Ok(cookie) = HeaderValue::from_str(&format!("sc_google_oauth={oauth_state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=600{}", if state.secure_cookie { "; Secure" } else { "" })) {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
 }
 
-async fn confirm_email_verification(
+async fn google_oauth_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<ConfirmEmailVerification>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    ensure_origin(&headers, &state)?;
-    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
-    let code = input.code.trim().to_string();
-    if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(ApiError::bad_request("invalid_verification_code", "Enter the eight-digit code from your email."));
-    }
-    let (email, stored_hash, expiry) = {
-        let mut guard = state.inner.lock().await;
-        if !consume_rate_limit(&mut guard, &format!("email-code:{token_hash}"), 8, Duration::from_secs(15 * 60)) {
-            return Err(ApiError::rate_limited());
-        }
-        let session = guard.sessions.get(&token_hash).ok_or_else(ApiError::unauthorized)?;
-        let email = session.email.clone();
-        let hash = session.email_verification_hash.clone().ok_or_else(|| ApiError::bad_request("verification_not_requested", "Request a verification code first."))?;
-        let expiry = session.email_verification_expires_at_ms.unwrap_or_default();
-        (email, hash, expiry)
+    Query(query): Query<GoogleCallbackQuery>,
+) -> Response {
+    let Some(client_id) = state.google_client_id.as_ref() else { return google_oauth_redirect(&state, "not_configured") };
+    let Some(client_secret) = state.google_client_secret.as_ref() else { return google_oauth_redirect(&state, "not_configured") };
+    let Some(oauth_state) = query.state.as_deref().filter(|value| value.len() == 64) else { return google_oauth_redirect(&state, "state_invalid") };
+    let cookie_state = cookie_value(&headers, "sc_google_oauth");
+    if cookie_state.as_deref() != Some(oauth_state) { return google_oauth_redirect(&state, "state_invalid") }
+    if query.error.is_some() { return google_oauth_redirect(&state, "cancelled") }
+    let Some(code) = query.code.as_deref().filter(|value| !value.is_empty() && value.len() < 4096) else {
+        return google_oauth_redirect(&state, "oauth_failed");
     };
-    if expiry <= unix_now_millis() {
-        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
-        return Err(ApiError::bad_request("verification_code_expired", "That code has expired. Request a new one."));
+    let Some(session_hash) = bound_session_hash(&headers, &state).await else { return google_oauth_redirect(&state, "session_expired") };
+    let oauth_context = {
+        let mut guard = state.inner.lock().await;
+        let Some(context) = guard.google_oauth_states.remove(oauth_state) else { return google_oauth_redirect(&state, "state_invalid") };
+        if context.expires_at <= Instant::now() || context.session_hash != session_hash {
+            return google_oauth_redirect(&state, "state_invalid");
+        }
+        context
+    };
+    let callback = format!("{}/api/v1/auth/google/callback", state.public_origin.trim_end_matches('/'));
+    let token_response = match state.http_client.post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("code", code),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("redirect_uri", callback.as_str()),
+            ("grant_type", "authorization_code"),
+        ]).send().await {
+        Ok(response) if response.status().is_success() => match response.json::<GoogleTokenResponse>().await {
+            Ok(token) => token,
+            Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+        },
+        _ => return google_oauth_redirect(&state, "oauth_failed"),
+    };
+    let header = match decode_header(&token_response.id_token) {
+        Ok(header) if header.alg == Algorithm::RS256 => header,
+        _ => return google_oauth_redirect(&state, "oauth_failed"),
+    };
+    let Some(kid) = header.kid.as_deref() else { return google_oauth_redirect(&state, "oauth_failed") };
+    let jwks = match state.http_client.get("https://www.googleapis.com/oauth2/v3/certs").send().await {
+        Ok(response) if response.status().is_success() => match response.json::<JwkSet>().await {
+            Ok(jwks) => jwks,
+            Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+        },
+        _ => return google_oauth_redirect(&state, "oauth_failed"),
+    };
+    let Some(jwk) = jwks.keys.iter().find(|key| key.common.key_id.as_deref() == Some(kid)) else {
+        return google_oauth_redirect(&state, "oauth_failed");
+    };
+    let decoding_key = match DecodingKey::from_jwk(jwk) {
+        Ok(key) => key,
+        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+    };
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_audience(&[client_id.as_str()]);
+    validation.set_issuer(&["https://accounts.google.com", "accounts.google.com"]);
+    let claims = match decode::<GoogleIdClaims>(&token_response.id_token, &decoding_key, &validation) {
+        Ok(token) => token.claims,
+        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+    };
+    if claims.iss != "https://accounts.google.com" && claims.iss != "accounts.google.com" {
+        return google_oauth_redirect(&state, "oauth_failed");
     }
-    let candidate_hash = stored_hash.clone();
-    let valid = tokio::task::spawn_blocking(move || verify_email_verification_code(&code, &candidate_hash))
-        .await.map_err(|_| ApiError::storage_unavailable())?;
-    if !valid {
-        return Err(ApiError::bad_request("verification_code_invalid", "That code does not match. Check it and try again."));
+    if claims.aud.as_str() != client_id.as_str() || claims.exp <= unix_now() || claims.nonce != oauth_context.nonce
+        || claims.sub.is_empty() || claims.email.is_empty() {
+        return google_oauth_redirect(&state, "oauth_failed");
     }
-    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
-    if mongo.sessions.find_one(doc! { "email": &email, "email_verified": true, "_id": { "$ne": &token_hash } })
-        .await.map_err(|_| ApiError::storage_unavailable())?.is_some() {
-        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
-        return Err(ApiError::new(StatusCode::CONFLICT, "email_already_verified", "This email is already verified on another profile."));
+    if !claims.email_verified { return google_oauth_redirect(&state, "email_unverified") }
+    let Some(mongo) = state.mongo.as_ref() else { return google_oauth_redirect(&state, "oauth_failed") };
+    if mongo.sessions.delete_many(doc! {
+        "google_sub": &claims.sub,
+        "expires_at": { "$lte": DateTime::now() },
+    }).await.is_err() {
+        return google_oauth_redirect(&state, "oauth_failed");
     }
-    let now = DateTime::now();
-    let result = mongo.sessions.update_one(doc! {
-        "_id": &token_hash,
-        "email": &email,
-        "email_verification_hash": &stored_hash,
-        "email_verification_expires_at_ms": { "$gt": unix_now_millis() },
-    }, doc! { "$set": { "email_verified": true }, "$unset": {
-        "email_verification_hash": "",
-        "email_verification_expires_at_ms": "",
-    } }).await.map_err(|_| ApiError::storage_unavailable())?;
-    if result.matched_count == 0 {
-        clear_email_verification_code(&state, &token_hash, &stored_hash).await?;
-        return Err(ApiError::bad_request("verification_code_expired", "That code has expired or was replaced. Request a new one."));
+    match mongo.sessions.find_one(doc! {
+        "google_sub": &claims.sub,
+        "expires_at": { "$gt": DateTime::now() },
+        "_id": { "$ne": &session_hash },
+    }).await {
+        Ok(Some(_)) => return google_oauth_redirect(&state, "identity_in_use"),
+        Ok(None) => {},
+        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
     }
-    let mut guard = state.inner.lock().await;
-    let session = guard.sessions.get_mut(&token_hash).ok_or_else(ApiError::unauthorized)?;
-    session.email_verified = true;
-    session.email_verification_hash = None;
-    session.email_verification_expires_at_ms = None;
-    Ok(Json(json!({ "email": email, "email_verified": true, "verified_at": now.timestamp_millis() })))
-}
-
-async fn clear_email_verification_code(state: &AppState, token_hash: &str, expected_hash: &str) -> Result<(), ApiError> {
-    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
-    mongo.sessions.update_one(doc! { "_id": token_hash, "email_verification_hash": expected_hash }, doc! { "$unset": {
-        "email_verification_hash": "",
-        "email_verification_expires_at_ms": "",
-    } }).await.map_err(|_| ApiError::storage_unavailable())?;
-    let mut guard = state.inner.lock().await;
-    if let Some(session) = guard.sessions.get_mut(token_hash) {
-        if session.email_verification_hash.as_deref() == Some(expected_hash) {
-            session.email_verification_hash = None;
-            session.email_verification_expires_at_ms = None;
+    {
+        let guard = state.inner.lock().await;
+        let Some(session) = guard.sessions.get(&session_hash) else { return google_oauth_redirect(&state, "session_expired") };
+        if session.google_sub.as_deref().is_some_and(|previous| previous != claims.sub) {
+            return google_oauth_redirect(&state, "identity_already_linked");
         }
     }
-    Ok(())
+    let email = claims.email.trim().to_ascii_lowercase();
+    match mongo.sessions.update_one(doc! { "_id": &session_hash }, doc! { "$set": {
+        "email": &email,
+        "google_sub": &claims.sub,
+    } }).await {
+        Ok(update) if update.matched_count == 1 => {},
+        Err(error) if error.to_string().contains("E11000") => return google_oauth_redirect(&state, "identity_in_use"),
+        _ => return google_oauth_redirect(&state, "oauth_failed"),
+    }
+    if let Some(session) = state.inner.lock().await.sessions.get_mut(&session_hash) {
+        session.email = email;
+        session.google_sub = Some(claims.sub);
+    }
+    google_oauth_redirect(&state, "linked")
 }
 
-fn hash_email_verification_code(code: &str) -> Result<String, ApiError> {
-    let mut salt_bytes = [0u8; 16];
-    random_fill(&mut salt_bytes).map_err(|_| ApiError::storage_unavailable())?;
-    let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| ApiError::storage_unavailable())?;
-    Argon2::default().hash_password(code.as_bytes(), &salt).map(|hash| hash.to_string())
-        .map_err(|_| ApiError::storage_unavailable())
+fn google_oauth_redirect(state: &AppState, result: &str) -> Response {
+    let location = format!("/profile?google={result}");
+    let mut response = (StatusCode::FOUND, [(axum::http::header::LOCATION, location)]).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    let cookie = format!("sc_google_oauth=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=0{}", if state.secure_cookie { "; Secure" } else { "" });
+    if let Ok(cookie) = HeaderValue::from_str(&cookie) { response.headers_mut().append(SET_COOKIE, cookie); }
+    response
 }
 
-fn verify_email_verification_code(code: &str, stored_hash: &str) -> bool {
-    let Ok(parsed_hash) = PasswordHash::new(stored_hash) else { return false };
-    Argon2::default().verify_password(code.as_bytes(), &parsed_hash).is_ok()
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(COOKIE)?.to_str().ok()?.split(';').filter_map(|item| item.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then(|| value.to_string()))
+}
+
+fn random_secret_hex() -> Result<String, ApiError> {
+    let mut bytes = [0u8; 32];
+    random_fill(&mut bytes).map_err(|_| ApiError::storage_unavailable())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 async fn update_profile_details(
@@ -1893,8 +1925,8 @@ async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Pr
     let previous = {
         let mut guard = state.inner.lock().await;
         let session = guard.sessions.get_mut(token_hash).ok_or_else(ApiError::unauthorized)?;
-        if !session.email_verified {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "email_verification_required", "Verify your email address before changing profile details."));
+        if session.google_sub.is_none() {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "google_verification_required", "Connect a verified Google account before changing profile details."));
         }
         if session.profile.username != profile.username || session.profile.age != profile.age || session.profile.gender != profile.gender {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "profile_fields_locked", "Username, age, and gender cannot be changed after account creation."));

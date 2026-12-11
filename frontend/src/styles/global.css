@@ -466,3 +466,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory .interest-picker { flex-wrap: wrap; }
   .safety-action { min-height: 40px; }
 }
+
+.profile-page-success { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--online) 40%, transparent); border-radius: 10px; color: var(--online); font-size: 12px; }
+.profile-verification-icon.google-icon { color: #4285f4; font-family: Arial, sans-serif; font-size: 25px; font-weight: 700; }
