@@ -15,7 +15,7 @@ use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Sal
 use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use getrandom::fill as random_fill;
 use image::{imageops::FilterType, GenericImageView, ImageFormat, ImageReader, Limits};
-use futures_util::TryStreamExt;
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use mongodb::{bson::{doc, DateTime, Document}, Client, Collection, Database};
 use serde::{Deserialize, Serialize};
@@ -165,8 +165,10 @@ enum ServerEvent {
     Message { from: &'static str, sender_id: UserId, message_id: u64, text: String, ts: u64 },
     MessageSent { client_id: String, message_id: u64, ts: u64 },
     MessageDelivered { message_id: u64 },
+    MessageRejected { client_id: String, code: String },
     Typing { is_typing: bool },
     PeerLeft,
+    PeerDisconnected,
     SessionEnded,
     Error { code: String },
     Pong,
@@ -2412,9 +2414,9 @@ async fn ws_handler(
         .into_response()
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, session_hash: String) {
+async fn handle_socket(socket: WebSocket, state: AppState, user_id: UserId, session_hash: String) {
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::channel::<ServerEvent>(64);
+    let (tx, rx) = mpsc::channel::<ServerEvent>(128);
     let valid_session = {
         let mut guard = state.inner.lock().await;
         let valid_session = guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now());
@@ -2425,7 +2427,45 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
         }
         valid_session
     };
-    if !valid_session { let _ = socket.send(Message::Close(None)).await; return; }
+    if !valid_session {
+        let (mut sender, _) = socket.split();
+        let _ = sender.send(Message::Close(None)).await;
+        return;
+    }
+
+    let (mut sender, mut receiver) = socket.split();
+    let (client_event_tx, mut client_event_rx) = mpsc::channel::<ClientEvent>(128);
+    let event_state = state.clone();
+    let event_worker = tokio::spawn(async move {
+        while let Some(event) = client_event_rx.recv().await {
+            handle_client_event(client_id, event, &event_state).await;
+        }
+    });
+
+    // Keep the socket writer independent from storage and application event
+    // handling. A slow disk or Mongo request must not stall heartbeats or live
+    // delivery to this browser.
+    let mut writer_task = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if sender.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                }
+                outgoing = rx.recv() => match outgoing {
+                    Some(event) => {
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            if sender.send(Message::Text(json.into())).await.is_err() { break; }
+                        }
+                        if matches!(event, ServerEvent::SessionEnded) { break; }
+                    }
+                    None => break,
+                },
+            }
+        }
+    });
 
     let mut last_activity = Instant::now();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
@@ -2435,15 +2475,15 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
         tokio::select! {
             _ = heartbeat.tick() => {
                 if last_activity.elapsed() > Duration::from_secs(60) { break; }
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
-            incoming = socket.recv() => {
+            _ = &mut writer_task => break,
+            incoming = receiver.next() => {
                 last_activity = Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(raw))) => {
                         if raw.len() > 8 * 1024 { break; }
                         if let Ok(event) = serde_json::from_str::<ClientEvent>(&raw) {
-                            handle_client_event(client_id, event, &state).await;
+                            if client_event_tx.send(event).await.is_err() { break; }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -2451,18 +2491,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: UserId, 
                     _ => {}
                 }
             }
-            outgoing = rx.recv() => match outgoing {
-                Some(event) => {
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        if socket.send(Message::Text(json.into())).await.is_err() { break; }
-                        if matches!(event, ServerEvent::SessionEnded) { break; }
-                    }
-                }
-                None => break,
-            },
         }
     }
+    drop(client_event_tx);
+    writer_task.abort();
     cleanup_client(client_id, &state).await;
+    drop(event_worker);
 }
 
 async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &AppState) {
@@ -2475,7 +2509,7 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             let trimmed = text.trim();
             if trimmed.is_empty() || trimmed.chars().count() > 2000 {
                 let mut guard = state.inner.lock().await;
-                send_event(&mut guard, client_id, ServerEvent::Error { code: "invalid_message".to_string() });
+                send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id, code: "invalid_message".to_string() });
                 return;
             }
             let prepared = {
@@ -2483,23 +2517,23 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                 let Some((sender_id, sender_session_hash)) = guard.clients.get(&client_id)
                     .map(|client| (client.user_id, client.session_hash.clone())) else { return };
                 if !guard.sessions.get(&sender_session_hash).is_some_and(|session| session.expires_at > Instant::now()) {
-                    send_event(&mut guard, client_id, ServerEvent::Error { code: "session_ended".to_string() });
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "session_ended".to_string() });
                     return;
                 }
                 if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) {
-                    send_event(&mut guard, client_id, ServerEvent::Error { code: "rate_limited".to_string() });
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "rate_limited".to_string() });
                     return;
                 }
                 let Some(peer_id) = guard.pairs.get(&client_id).copied() else {
-                    send_event(&mut guard, client_id, ServerEvent::Error { code: "chat_not_connected".to_string() });
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "chat_not_connected".to_string() });
                     return;
                 };
                 let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else {
-                    send_event(&mut guard, client_id, ServerEvent::Error { code: "chat_not_connected".to_string() });
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "chat_not_connected".to_string() });
                     return;
                 };
                 if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) {
-                    send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "user_unavailable".to_string() });
                     return;
                 }
                 let Some(sender) = profile_for_user(&guard, sender_id) else { return };
@@ -2508,11 +2542,15 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             };
             let message_id = match random_u64() {
                 Ok(id) => id & ((1u64 << 53) - 1),
-                Err(_) => return,
+                Err(_) => {
+                    let mut guard = state.inner.lock().await;
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id, code: "storage_unavailable".to_string() });
+                    return;
+                }
             };
             if state.store_chat_message(&prepared.1, &prepared.2, message_id, trimmed).await.is_err() {
                 let mut guard = state.inner.lock().await;
-                send_event(&mut guard, client_id, ServerEvent::Error { code: "storage_unavailable".to_string() });
+                send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id, code: "storage_unavailable".to_string() });
                 return;
             }
             let mut guard = state.inner.lock().await;
@@ -2523,6 +2561,7 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             }
         }
         ClientEvent::MessageReceived { message_id, sender_id } => {
+            if !allow_client_event(client_id, "message_received", 120, Duration::from_secs(10), state).await { return; }
             let mut guard = state.inner.lock().await;
             if let Some(peer_id) = guard.pairs.get(&client_id).copied() {
                 if guard.clients.get(&peer_id).is_some_and(|peer| peer.user_id == sender_id) {
@@ -2560,7 +2599,7 @@ fn send_event(state: &mut ChatState, client_id: ClientId, event: ServerEvent) {
     state.clients.remove(&client_id);
     if let Some(peer_id) = state.pairs.remove(&client_id) {
         state.pairs.remove(&peer_id);
-        let peer_failed = state.clients.get(&peer_id).is_some_and(|peer| peer.tx.try_send(ServerEvent::PeerLeft).is_err());
+        let peer_failed = state.clients.get(&peer_id).is_some_and(|peer| peer.tx.try_send(ServerEvent::PeerDisconnected).is_err());
         if peer_failed {
             state.clients.remove(&peer_id);
         }
@@ -2645,7 +2684,7 @@ async fn unpair_client(client_id: ClientId, state: &AppState, notify_peer: bool)
     if let Some(peer_id) = guard.pairs.remove(&client_id) {
         guard.pairs.remove(&peer_id);
         if notify_peer {
-            send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
+            send_event(&mut guard, peer_id, ServerEvent::PeerDisconnected);
         }
     }
 }
