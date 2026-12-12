@@ -154,7 +154,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .person-row:has(.person-profile-meta) .person-copy { flex: 1; }
 .presence-label.is-online { color: var(--online); }
 .dot-separator { color: var(--muted); }
-.unread-count { min-width: 19px; height: 19px; display: grid; place-items: center; padding: 0 5px; border-radius: 50%; color: white; background: var(--accent); font-size: 10px; font-weight: 700; }
+.unread-count { min-width: 19px; height: 19px; display: grid; place-items: center; padding: 0 5px; border-radius: 50%; color: var(--on-danger); background: var(--danger); font-size: 10px; font-weight: 700; }
 .directory-tabs button.inbox-has-new span { color: var(--on-danger); background: var(--danger); box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 42%, transparent); animation: inbox-alert-pulse 1.15s ease-out 2; }
 .rail-badge-new { background: var(--danger); box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 50%, transparent); animation: inbox-alert-pulse 1.15s ease-out 2; }
 .people-skeleton { display: flex; flex-direction: column; gap: 9px; padding: 2px 12px 10px; }
@@ -283,6 +283,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .toast { position: fixed; right: 22px; bottom: max(22px, env(safe-area-inset-bottom)); z-index: 30; max-width: min(420px, calc(100vw - 32px)); display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: var(--surface-raised); box-shadow: var(--shadow); font-size: 11px; animation: modal-in var(--base) ease both; }
 .toast > svg { flex: 0 0 auto; color: var(--accent); }
 .toast button { flex: 0 0 auto; display: grid; place-items: center; margin-left: auto; padding: 4px; border: 0; color: var(--muted); background: transparent; cursor: pointer; }
+.message-alert { position: fixed; right: 22px; bottom: 22px; z-index: 31; width: min(340px, calc(100vw - 32px)); min-height: 68px; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line)); border-radius: 18px; color: var(--text); background: var(--surface-raised); text-align: left; cursor: pointer; animation: message-alert-in 220ms cubic-bezier(.2,.8,.2,1) both; }
+.message-alert:hover { border-color: var(--danger); transform: translateY(-2px); }
+.message-alert:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+.message-alert-icon { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border-radius: 50%; color: var(--on-danger); background: var(--danger); }
+.message-alert-copy { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.message-alert-copy strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.message-alert-copy small { color: var(--muted); font-size: 10px; }
+.message-alert-arrow { color: var(--muted); font-size: 18px; }
+@keyframes message-alert-in { from { opacity: 0; transform: translateY(10px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+body:has(.message-alert) .toast { bottom: 102px; }
 
 .boot-screen { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 13px; color: var(--text); background: var(--bg); opacity: 1; transition: opacity 220ms ease; }
 .boot-screen-leaving { opacity: 0; pointer-events: none; }
@@ -403,6 +413,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .modal-card { padding: 28px 23px 22px; border-radius: 22px; }
   .modal-mark { margin-bottom: 18px; }
   .toast { right: 12px; bottom: calc(92px + env(safe-area-inset-bottom)); left: 12px; max-width: none; }
+  .message-alert { right: 12px; bottom: calc(92px + env(safe-area-inset-bottom)); left: 12px; width: auto; }
+  body:has(.message-alert) .toast { bottom: calc(168px + env(safe-area-inset-bottom)); }
   .mobile-bottom-nav { --nav-curve-x: 50%; position: fixed; right: 0; bottom: calc(16px + env(safe-area-inset-bottom)); left: 0; z-index: 12; isolation: isolate; width: min(88vw, 360px); height: 64px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center; margin: 0 auto; padding: 5px 8px; border-radius: var(--radius-full); color: var(--muted); background: transparent; }
   .mobile-bottom-nav:has(.mobile-nav-inbox[aria-current="page"]) { --nav-curve-x: 31%; }
   .mobile-bottom-nav:has(.mobile-nav-profile:is(:hover, :focus-visible)) { --nav-curve-x: 12%; }
@@ -419,6 +431,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .mobile-nav-item.mobile-nav-active { transform: translateY(-3px); color: var(--text); background: var(--surface); }
   .mobile-nav-item:focus-visible, .mobile-nav-home:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
   .mobile-nav-badge { position: absolute; top: 1px; right: 0; min-width: 17px; height: 17px; display: grid; place-items: center; padding: 0 4px; border: 2px solid var(--surface-raised); border-radius: var(--radius-full); color: var(--on-danger); background: var(--danger); font-size: 9px; font-weight: 700; }
+  .mobile-nav-badge-new { animation: inbox-alert-pulse 1.15s ease-out 2; }
   .mobile-nav-indicator, .mobile-nav-center-indicator { position: absolute; bottom: 1px; width: 4px; height: 4px; border-radius: 50%; background: var(--online); }
   .mobile-nav-spacer { position: relative; z-index: 1; width: 44px; height: 44px; place-self: center; }
   .mobile-nav-home { position: absolute; z-index: 3; top: -18px; left: 50%; width: 58px; height: 58px; display: grid; place-items: center; padding: 0; transform: translateX(-50%); border: 4px solid var(--bg); border-radius: 50%; color: var(--on-action); background: var(--action); box-shadow: 0 3px 10px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; transition: color var(--base), background var(--base), transform var(--fast); }
@@ -435,6 +448,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .safety-action span { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .message-alert, .mobile-nav-badge-new { animation: none !important; }
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
 

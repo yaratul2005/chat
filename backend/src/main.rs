@@ -162,11 +162,12 @@ enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    Message { from: &'static str, sender_id: UserId, message_id: u64, text: String, ts: u64 },
+    Message { from: &'static str, sender_id: UserId, sender: Profile, message_id: u64, text: String, ts: u64 },
     MessageSent { client_id: String, message_id: u64, ts: u64 },
     MessageDelivered { message_id: u64, recipient_id: UserId },
     MessageRejected { client_id: String, code: String },
     Typing { from_user_id: UserId, is_typing: bool },
+    InboxUpdated,
     PeerLeft,
     SessionEnded,
     Error { code: String },
@@ -209,7 +210,14 @@ struct UsersResponse {
 
 #[derive(Serialize)]
 struct InboxResponse {
-    conversations: Vec<Profile>,
+    conversations: Vec<InboxConversation>,
+}
+
+#[derive(Serialize)]
+struct InboxConversation {
+    #[serde(flatten)]
+    profile: Profile,
+    unread: bool,
 }
 
 #[derive(Serialize)]
@@ -444,7 +452,7 @@ impl AppState {
             if is_new { remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await; }
             return Err("MongoDB metadata storage is unavailable".to_string());
         };
-        if let Err(error) = mongo.store_chat_metadata(sender, recipient).await {
+        if let Err(error) = mongo.store_chat_metadata(sender, recipient, message.id).await {
             if is_new { remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await; }
             return Err(error);
         }
@@ -623,7 +631,7 @@ impl MongoStore {
         Ok(false)
     }
 
-    async fn store_chat_metadata(&self, sender: &Profile, recipient: &Profile) -> Result<(), String> {
+    async fn store_chat_metadata(&self, sender: &Profile, recipient: &Profile, message_id: u64) -> Result<(), String> {
         let lo = sender.id.min(recipient.id);
         let hi = sender.id.max(recipient.id);
         let conversation_id = format!("{lo}:{hi}");
@@ -633,11 +641,19 @@ impl MongoStore {
         ];
         let now = DateTime::now();
         let expires_at = DateTime::from_millis(now.timestamp_millis().saturating_add(24 * 60 * 60 * 1000));
+        let mut fields = doc! {
+            "expires_at": expires_at,
+            "last_activity_at": now,
+            "last_message_at": now,
+            "last_message_id": message_id as i64,
+            "last_sender_id": sender.id as i64,
+        };
+        fields.insert(format!("read_at.{}", sender.id), now);
         self.chat_history.update_one(
             doc! { "_id": conversation_id },
             doc! {
                 "$setOnInsert": { "participants": [lo as i64, hi as i64], "profiles": profiles.to_vec(), "created_at": now },
-                "$set": { "expires_at": expires_at, "last_activity_at": now },
+                "$set": fields,
             },
         ).upsert(true).await.map_err(|error| error.to_string())?;
         Ok(())
@@ -997,6 +1013,7 @@ async fn main() {
         .route("/api/v1/users", get(list_users))
         .route("/api/v1/inbox", get(list_inbox))
         .route("/api/v1/chats/{peer_id}/messages", get(list_chat_messages))
+        .route("/api/v1/chats/{peer_id}/read", post(mark_chat_read))
         .route("/api/v1/reports", post(create_report))
         .route("/api/v1/blocks/{user_id}", put(block_user).delete(unblock_user))
         .route("/api/v1/admin/status", get(admin_status))
@@ -2169,6 +2186,7 @@ async fn list_users(
 async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<InboxResponse>, ApiError> {
     let current = authenticated_profile(&headers, &state).await?;
     let guard = state.inner.lock().await;
+    let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>();
     let mut user_ids = HashSet::new();
     let mut conversations = Vec::new();
     let blocked_users = guard.blocks.iter().filter_map(|(blocker, blocked)| {
@@ -2184,17 +2202,54 @@ async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result
     }).sort(doc! { "last_activity_at": -1 }).limit(50).await.map_err(|_| ApiError::storage_unavailable())?;
     while let Some(chat) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
         let Some(profiles) = chat.get_array("profiles").ok() else { continue };
+        let last_sender_id = chat.get_i64("last_sender_id").ok()
+            .or_else(|| chat.get_i32("last_sender_id").ok().map(i64::from));
+        let last_message_at = chat.get_datetime("last_message_at").ok();
+        let reader_key = current.id.to_string();
+        let read_at = chat.get_document("read_at").ok()
+            .and_then(|readers| readers.get_datetime(&reader_key).ok());
+        let unread = last_sender_id != Some(current.id as i64)
+            && last_message_at.is_some_and(|sent_at| read_at.map_or(true, |read_at| sent_at > read_at));
         for value in profiles {
             let Some(profile_doc) = value.as_document() else { continue };
             let Ok(mut profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
             if profile.id == current.id || blocked_users.contains(&profile.id) || !user_ids.insert(profile.id) { continue; }
-            profile.online = false;
+            profile.online = online_users.contains(&profile.id);
             profile.busy = false;
             profile.waiting = false;
-            conversations.push(profile);
+            conversations.push(InboxConversation { profile, unread });
         }
     }
     Ok(Json(InboxResponse { conversations }))
+}
+
+async fn mark_chat_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(peer_id): Path<UserId>,
+) -> Result<StatusCode, ApiError> {
+    ensure_origin(&headers, &state)?;
+    let current = authenticated_profile(&headers, &state).await?;
+    if peer_id == current.id { return Err(ApiError::bad_request("invalid_target", "You cannot open a chat with yourself.")); }
+    let lo = current.id.min(peer_id);
+    let hi = current.id.max(peer_id);
+    let conversation_id = format!("{lo}:{hi}");
+    let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
+    let filter = doc! {
+        "_id": &conversation_id,
+        "participants": current.id as i64,
+        "expires_at": { "$gt": DateTime::now() },
+    };
+    if mongo.chat_history.find_one(filter.clone()).await.map_err(|_| ApiError::storage_unavailable())?.is_none() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let mut fields = Document::new();
+    fields.insert(format!("read_at.{}", current.id), DateTime::now());
+    mongo.chat_history.update_one(filter, doc! { "$set": fields }).await.map_err(|_| ApiError::storage_unavailable())?;
+    let mut guard = state.inner.lock().await;
+    let clients = guard.clients.iter().filter_map(|(client_id, client)| (client.user_id == current.id).then_some(*client_id)).collect::<Vec<_>>();
+    for client_id in clients { send_event(&mut guard, client_id, ServerEvent::InboxUpdated); }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_chat_messages(
@@ -2540,7 +2595,7 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                 let recipient_client_ids = guard.clients.iter().filter_map(|(recipient_client_id, client)|
                     (client.user_id == prepared.0).then_some(*recipient_client_id)).collect::<Vec<_>>();
                 for recipient_client_id in recipient_client_ids {
-                    send_event(&mut guard, recipient_client_id, ServerEvent::Message { from: "peer", sender_id: prepared.1.id, message_id, text: trimmed.to_string(), ts: sent_at });
+                    send_event(&mut guard, recipient_client_id, ServerEvent::Message { from: "peer", sender_id: prepared.1.id, sender: prepared.1.clone(), message_id, text: trimmed.to_string(), ts: sent_at });
                 }
             }
         }

@@ -11,7 +11,7 @@ type Person = {
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
-type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean };
+type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
 
 async function readApiJson<T>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
@@ -29,7 +29,7 @@ function toPerson(profile: ServerProfile): Person {
   return {
     id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
-    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: 0, messages: [],
+    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: profile.unread ? 1 : 0, messages: [],
   };
 }
 
@@ -46,11 +46,12 @@ function countryFlagEmoji(countryCode: string) {
 type ChatEvent =
   | { type: 'presence'; users: ServerProfile[]; online_count: number }
   | { type: 'chat_started'; session_id: string; peer: ServerProfile; request_id?: string }
-  | { type: 'message'; from: 'peer'; sender_id: number; message_id: number; text: string; ts: number }
+  | { type: 'message'; from: 'peer'; sender_id: number; sender?: ServerProfile; message_id: number; text: string; ts: number }
   | { type: 'message_sent'; client_id: string; message_id: number; ts: number }
   | { type: 'message_delivered'; message_id: number; recipient_id: number }
   | { type: 'message_rejected'; client_id: string; code: string }
   | { type: 'typing'; from_user_id: number; is_typing: boolean }
+  | { type: 'inbox_updated' }
   | { type: 'peer_left' }
   | { type: 'session_ended' }
   | { type: 'error'; code: string }
@@ -96,7 +97,7 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
       <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
-    {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
+    {person.unread > 0 && <span className="unread-count" aria-label="Unread conversation">•</span>}
     {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
   </button>;
@@ -157,6 +158,7 @@ export function App() {
   const [onlineUserCount, setOnlineUserCount] = useState(0);
   const [inboxCount, setInboxCount] = useState(0);
   const [inboxHasNewMessage, setInboxHasNewMessage] = useState(false);
+  const [messageAlert, setMessageAlert] = useState('');
   const [reportNote, setReportNote] = useState('');
   const [reportError, setReportError] = useState('');
   const [reportSaving, setReportSaving] = useState(false);
@@ -325,7 +327,12 @@ export function App() {
         if (filterInbox) setPeople(profiles.map(toPerson));
         else setOnlinePeople(profiles.map(toPerson));
         setDirectoryError('');
-        if (filterInbox) setInboxCount(profiles.length);
+        if (filterInbox) {
+          const unreadCount = profiles.filter((profile) => profile.unread).length;
+          setInboxCount(unreadCount);
+          setInboxHasNewMessage(unreadCount > 0);
+          if (unreadCount === 0) setMessageAlert('');
+        }
         else setOnlineUserCount(profiles.length);
       } catch (error) {
         if (active) setDirectoryError(error instanceof Error ? error.message : 'Could not load people.');
@@ -352,6 +359,12 @@ export function App() {
     const timer = window.setTimeout(() => setNotice(''), 2800);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    if (!messageAlert) return;
+    const timer = window.setTimeout(() => setMessageAlert(''), 6500);
+    return () => window.clearTimeout(timer);
+  }, [messageAlert]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -396,6 +409,7 @@ export function App() {
       if (!response.ok) return;
       const payload = await readApiJson<{ messages?: Array<{ id: number; text: string; from: 'me' | 'them'; ts: number }> }>(response);
       if (activeChatTargetRef.current !== peerId) return;
+      void markChatRead(peerId);
       const history = (payload.messages ?? []).map((message) => ({ id: message.id, text: message.text, from: message.from, time: formatTimestamp(message.ts) } satisfies Message));
       setChatMessages((current) => {
         const liveIds = new Set(current.map((message) => message.id));
@@ -423,13 +437,27 @@ export function App() {
       if (!response.ok) return;
       const payload = await readApiJson<{ conversations?: ServerProfile[] }>(response);
       const conversations = (payload.conversations ?? []).map(toPerson);
-      setInboxCount(conversations.length);
+      const unreadCount = conversations.filter((person) => person.unread > 0).length;
+      setInboxCount(unreadCount);
+      setInboxHasNewMessage(unreadCount > 0);
+      if (unreadCount === 0) setMessageAlert('');
       setPeople((current) => {
         const existing = new Map(current.map((person) => [person.id, person]));
         return conversations.map((person) => ({ ...existing.get(person.id), ...person }));
       });
     } catch {
       // Keep the live chat available if inbox refresh is temporarily unavailable.
+    }
+  }
+
+  async function markChatRead(peerId: number) {
+    if (document.visibilityState !== 'visible') return;
+    try {
+      const response = await fetch(`/api/v1/chats/${peerId}/read`, { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) return;
+      await refreshInbox();
+    } catch {
+      // A later inbox refresh will reconcile the read state.
     }
   }
 
@@ -528,8 +556,7 @@ export function App() {
         void loadChatHistory(peer.id);
       } else if (data.type === 'message') {
         setStrangerTyping(false);
-        setInboxHasNewMessage(true);
-        void refreshInbox();
+        const isVisibleConversation = activeChatTargetRef.current === data.sender_id && document.visibilityState === 'visible';
         if (activeChatTargetRef.current === data.sender_id) {
           setChatMessages((current) => current.some((message) => message.id === data.message_id)
             ? current
@@ -540,6 +567,15 @@ export function App() {
             }
           });
         }
+        if (isVisibleConversation) {
+          void markChatRead(data.sender_id);
+        } else {
+          setInboxHasNewMessage(true);
+          void refreshInbox();
+          setMessageAlert(data.sender?.display_name?.trim() || data.sender?.username || 'Someone');
+        }
+      } else if (data.type === 'inbox_updated') {
+        void refreshInbox();
       } else if (data.type === 'message_sent') {
         outgoingTextRef.current.delete(data.client_id);
         retryMessagesRef.current.delete(data.client_id);
@@ -772,7 +808,7 @@ export function App() {
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
         <button className={`rail-button${section === 'people' ? ' rail-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); }} aria-label="Discover people" aria-current={section === 'people' ? 'page' : undefined}><Icon name="people" /><span>Discover</span></button>
-        <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); }} aria-label={inboxHasNewMessage ? 'Open inbox, new message' : 'Open inbox'} aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className={`rail-badge${inboxHasNewMessage ? ' rail-badge-new' : ''}`} />}</button>
+      <button className={`rail-button${section === 'inbox' ? ' rail-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); }} aria-label={unreadTotal > 0 ? `Open inbox, ${unreadTotal} unread conversations` : 'Open inbox'} aria-current={section === 'inbox' ? 'page' : undefined}><Icon name="chat" /><span>Inbox</span>{unreadTotal > 0 && <i className={`rail-badge${inboxHasNewMessage ? ' rail-badge-new' : ''}`} />}</button>
       </nav>
       <div className="rail-bottom">
         <button className="rail-button theme-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /><span>Theme</span></button>
@@ -787,7 +823,7 @@ export function App() {
     <main className="workspace" id="home">
       <section className={`directory${mobileChatOpen ? ' directory-hidden' : ''}`} aria-label={section === 'people' ? 'People' : 'Inbox'}>
         <header className="directory-header">
-          <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{onlineUserCount}</span></button><button className={`${filterInbox ? 'tab-active ' : ''}${inboxHasNewMessage ? 'inbox-has-new' : ''}`} onClick={() => { setFilterInbox(true); setSection('inbox'); setInboxHasNewMessage(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} conversations, new message` : `Inbox, ${unreadTotal} conversations`}>Inbox <span>{unreadTotal}</span></button></div>
+      <div className="directory-tabs"><button className={!filterInbox ? 'tab-active' : ''} onClick={() => { setFilterInbox(false); setSection('people'); }}>Users <span>{onlineUserCount}</span></button><button className={`${filterInbox ? 'tab-active ' : ''}${inboxHasNewMessage ? 'inbox-has-new' : ''}`} onClick={() => { setFilterInbox(true); setSection('inbox'); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'}>Inbox <span>{unreadTotal}</span></button></div>
         </header>
         <div className="filter-row" aria-label="Filter by gender">{(['All', 'Female', 'Male'] as const).map((value) => <button key={value} className={filter === value ? 'filter-active' : ''} onClick={() => setFilter(value)}>{value}</button>)}</div>
         <div className="people-list" role="list" aria-label={filterInbox ? 'Conversations' : 'Available people'}>
@@ -827,7 +863,7 @@ export function App() {
     <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
       <span className="mobile-nav-curve" aria-hidden="true" />
       <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-      <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
+      <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
       <span className="mobile-nav-spacer" aria-hidden="true" />
       <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
       <a className="mobile-nav-item mobile-nav-support" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>
@@ -839,6 +875,7 @@ export function App() {
 
     {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Thanks for helping keep chat safe</span><h2 id="report-title">Report received</h2><p>Your report has been saved for moderation review. Reports that someone may be under 18 immediately restrict that account pending review.</p><div className="report-actions"><button className="secondary-button" onClick={blockActivePerson}>Block {activePerson.name}</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={submitReport}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><label className="field-label" htmlFor="report-note">Additional details (optional)</label><textarea className="text-field report-note" id="report-note" value={reportNote} onChange={(event) => setReportNote(event.target.value)} maxLength={1000} rows={3} placeholder="Share relevant context" />{reportError && <p className="field-error" role="alert">{reportError}</p>}<button className="primary-button report-submit" type="submit" disabled={reportSaving}>{reportSaving ? 'Sending…' : 'Send report'}</button></form></>}</section></div>}
 
+    {messageAlert && <button className="message-alert" onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); setMessageAlert(''); }} aria-label={`${messageAlert} sent you a message. Open inbox.`}><span className="message-alert-icon"><MessageCircle size={18} aria-hidden="true" /></span><span className="message-alert-copy"><strong>{messageAlert}</strong><small>Sent you a message · Open inbox</small></span><span className="message-alert-arrow" aria-hidden="true">→</span></button>}
     {notice && <div className="toast" role="status"><Icon name="shield" size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss notification"><Icon name="close" size={15} /></button></div>}
 
     {showLoadingScreen && <div className={`boot-screen${profileLoading ? '' : ' boot-screen-leaving'}`} role="status" aria-live="polite" aria-hidden={!profileLoading}>
