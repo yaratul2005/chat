@@ -2416,7 +2416,7 @@ async fn ws_handler(
 
 async fn handle_socket(socket: WebSocket, state: AppState, user_id: UserId, session_hash: String) {
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel::<ServerEvent>(128);
+    let (tx, mut rx) = mpsc::channel::<ServerEvent>(128);
     let valid_session = {
         let mut guard = state.inner.lock().await;
         let valid_session = guard.sessions.get(&session_hash).is_some_and(|session| session.expires_at > Instant::now());
