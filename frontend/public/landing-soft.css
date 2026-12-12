@@ -1,0 +1,64 @@
+:root {
+  --action: #5b43d8;
+  --on-action: #ffffff;
+  --accent: #624be3;
+  --soft: #f0edff;
+}
+:root[data-theme="dark"] {
+  --bg: #0d0b13;
+  --surface: #191622;
+  --soft: #201c2a;
+  --text: #f7f5fc;
+  --muted: #b3adbf;
+  --line: #4b455a;
+  --action: #a58aff;
+  --on-action: #180d35;
+  --accent: #b9a7ff;
+}
+
+html { scroll-behavior: smooth; }
+::selection { color: var(--on-action); background: var(--action); }
+a, button, summary, .conversation-card, .step-card, .safety-section {
+  transition-timing-function: cubic-bezier(.2, .75, .25, 1);
+}
+.site-header { background: color-mix(in srgb, var(--bg) 92%, transparent); }
+.nav-cta, .primary-cta { border-radius: 999px; transition: transform 180ms cubic-bezier(.2,.75,.25,1), background 180ms ease, box-shadow 180ms ease; }
+.nav-cta:hover, .primary-cta:hover { transform: translateY(-2px); box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 20%, transparent); opacity: 1; }
+.nav-cta:active, .primary-cta:active { transform: scale(.975); box-shadow: none; }
+.hero-copy { animation: soft-rise-in 440ms cubic-bezier(.2,.75,.25,1) both; }
+.conversation-card { border-radius: 26px; transition: transform 220ms cubic-bezier(.2,.75,.25,1), border-color 220ms ease, background 220ms ease; }
+.conversation-card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.conversation-top { border-color: var(--line); }
+.bubble { border-radius: 20px; }
+.bubble-them { border-bottom-left-radius: 7px; }
+.bubble-you { border-bottom-right-radius: 7px; }
+.conversation-compose { border-radius: 999px; }
+.send-icon { border-radius: 50%; color: var(--on-action); background: var(--action); }
+.hero-copy > .eyebrow, .section-heading .eyebrow, .safety-section .eyebrow,
+.closing-cta .eyebrow, .step-number { color: var(--accent); }
+.hero h1 em { color: var(--accent); }
+.online-label { color: var(--online, #168b55); }
+.online-label i { background: var(--online, #168b55); }
+.intro-strip, .closing-cta, .bd-how { background: color-mix(in srgb, var(--surface) 78%, var(--bg)); }
+.step-card { border-radius: 22px; transition: transform 180ms ease, border-color 180ms ease, background 180ms ease; }
+.step-card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--surface) 86%, var(--accent)); }
+.safety-section { border-radius: 24px; transition: border-color 180ms ease, background 180ms ease; }
+.safety-mark { border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.text-cta:hover, .safety-link:hover, .nav-link:hover, .site-footer nav a:hover { color: var(--accent); }
+.faq-list summary::after { color: var(--accent); transition: transform 160ms ease; }
+.faq-list details[open] summary::after { transform: rotate(45deg); }
+.faq-list details p { animation: soft-fade-in 180ms ease both; }
+.site-footer { border-color: var(--line); }
+
+@keyframes soft-rise-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes soft-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  .conversation-card:hover, .step-card:hover, .nav-cta:hover, .primary-cta:hover { transform: none; }
+}

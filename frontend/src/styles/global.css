@@ -491,3 +491,55 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 
 .profile-page-success { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--online) 40%, transparent); border-radius: 10px; color: var(--online); font-size: 12px; }
+
+/* Modern soft rounded interaction system */
+.primary-button, .secondary-button, .nav-cta, .primary-cta, .signup-method-card,
+.icon-button, .rail-button, .filter-row button, .directory-tabs button,
+.person-row, .safety-action, .composer, .composer-suggestions button,
+.profile-secondary-button, .profile-text-button, .relationship-options label,
+.mobile-nav-item, .mobile-nav-home {
+  transition-timing-function: cubic-bezier(.2, .75, .25, 1);
+}
+.primary-button, .secondary-button { border-radius: var(--radius-full); transition: transform var(--fast), filter var(--base), background-color var(--base), box-shadow var(--base); }
+.primary-button:hover, .secondary-button:hover { transform: translateY(-2px); filter: brightness(1.06); }
+.primary-button:active, .secondary-button:active { transform: scale(.975); filter: none; }
+.signup-method-card { border-radius: 20px; }
+.signup-method-card:hover { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-raised)); }
+.signup-method-icon { border-radius: 15px; }
+.brand-mark, .modal-mark, .profile-page-brand-mark { border-radius: 16px; }
+.profile-page-card { border-radius: 24px; }
+.profile-secondary-button { transition: color var(--base), background-color var(--base), border-color var(--base), transform var(--fast); }
+.relationship-options label { transition: color var(--base), background-color var(--base), border-color var(--base), transform var(--fast); }
+.profile-locked-section { border-radius: 18px; }
+.text-field:not(textarea), .profile-text-field:not(textarea), .search-box, .gender-options, .conversation-compose { border-radius: var(--radius-full); }
+.composer { border-radius: 22px; }
+.profile-bio-field, .report-note { border-radius: 18px; }
+.text-field:focus, .profile-text-field:focus { border-color: var(--accent); outline: 0; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.search-box:focus-within, .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent); }
+.filter-row button, .directory-tabs button { transition: color var(--base), background var(--base), border-color var(--base), transform var(--fast); }
+.filter-row button:hover, .directory-tabs button:hover { transform: translateY(-1px); }
+.filter-row button.filter-active { border-color: color-mix(in srgb, var(--accent) 42%, transparent); color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 84%, transparent); }
+.directory-tabs button.tab-active { border-color: color-mix(in srgb, var(--accent) 45%, var(--directory-line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--directory-surface)); }
+.directory-tabs button.tab-active span { color: inherit; }
+.person-row { transition: color var(--base), background var(--base), border-color var(--base), transform var(--fast); }
+.person-row:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--person-bg) 92%, var(--accent)); }
+.person-row.selected { border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--person-bg) 88%, var(--accent)); }
+.composer { transition: border-color var(--base), box-shadow var(--base), background var(--base); }
+.message-bubble { border-radius: 20px 20px 20px 8px; }
+.message-mine .message-bubble { border-radius: 20px 20px 8px 20px; }
+.modal-card { border-radius: 26px; }
+.toast { border-radius: 18px; border-color: color-mix(in srgb, var(--accent) 34%, var(--line)); }
+.relationship-options label.relationship-selected { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 82%, transparent); }
+.profile-verification-icon { border-radius: 16px; }
+.safety-action, .icon-button, .profile-secondary-button { border-radius: var(--radius-full); }
+.icon-button { transition: color var(--base), background-color var(--base), transform var(--fast); }
+.icon-button:hover { color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 72%, transparent); }
+.mobile-nav-item.mobile-nav-active { color: var(--accent); }
+.mobile-nav-home { background: var(--action); }
+
+@media (prefers-reduced-motion: reduce) {
+  .person-row:hover, .filter-row button:hover, .directory-tabs button:hover,
+  .primary-button:hover, .secondary-button:hover, .signup-method-card:hover {
+    transform: none;
+  }
+}
