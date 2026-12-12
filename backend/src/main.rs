@@ -84,11 +84,20 @@ struct ChatState {
     restricted_ips: HashMap<String, u64>,
     rate_windows: HashMap<String, VecDeque<Instant>>,
     google_oauth_states: HashMap<String, GoogleOAuthState>,
+    pending_google_signups: HashMap<String, PendingGoogleSignup>,
 }
 
 struct GoogleOAuthState {
-    session_hash: String,
+    session_hash: Option<String>,
+    signup: bool,
     nonce: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct PendingGoogleSignup {
+    google_sub: String,
+    email: String,
     expires_at: Instant,
 }
 
@@ -172,6 +181,11 @@ struct CreateSessionRequest {
     accepted_terms: bool,
     #[serde(default)]
     turnstile_token: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleOAuthStartQuery {
+    flow: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1459,7 +1473,22 @@ async fn create_session(
     if !input.accepted_terms {
         return Err(ApiError::bad_request("terms_required", "Accept the terms and confirm you are 18 or older."));
     }
-    verify_turnstile(&state, &input.turnstile_token, "signup").await?;
+    let google_signup_token = cookie_value(&headers, "sc_google_signup");
+    let pending_google_signup = if let Some(token) = google_signup_token.as_deref() {
+        let token_hash = hash_token(token);
+        let mut guard = state.inner.lock().await;
+        guard.pending_google_signups.retain(|_, signup| signup.expires_at > Instant::now());
+        Some(guard.pending_google_signups.get(&token_hash).cloned().ok_or_else(|| ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "google_signup_expired",
+            "Google verification expired. Please choose Google sign-in again.",
+        ))?)
+    } else {
+        None
+    };
+    if pending_google_signup.is_none() {
+        verify_turnstile(&state, &input.turnstile_token, "signup").await?;
+    }
     let gender = match input.gender.trim().to_ascii_lowercase().as_str() {
         "male" => "Male",
         "female" => "Female",
@@ -1513,13 +1542,24 @@ async fn create_session(
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "account_limit_reached", "This browser or network has reached its account creation limit. Try again later."));
     }
 
+    if let (Some(token), Some(pending)) = (google_signup_token.as_deref(), pending_google_signup.as_ref()) {
+        let mut guard = state.inner.lock().await;
+        let token_hash = hash_token(token);
+        let Some(confirmed) = guard.pending_google_signups.remove(&token_hash) else {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "google_signup_expired", "Google verification expired. Please choose Google sign-in again."));
+        };
+        if confirmed.expires_at <= Instant::now() || confirmed.google_sub != pending.google_sub || confirmed.email != pending.email {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "google_signup_expired", "Google verification expired. Please choose Google sign-in again."));
+        }
+    }
+
     let now = Instant::now();
     let country = request_country(&headers, &state);
     let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
     let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     let ip_ciphertext = state.ip_encryption_key.as_ref().and_then(|key| encrypt_ip(&request_ip_address, key));
-    if let Err(error) = mongo.sessions.insert_one(doc! {
+    let mut session_document = doc! {
         "_id": token_hash.as_str(),
         "profile": profile_document,
         "ip_hash": request_ip.as_str(),
@@ -1528,8 +1568,16 @@ async fn create_session(
         "created_at": DateTime::now(),
         "last_seen_at": DateTime::now(),
         "expires_at": expires_at,
-    }).await {
+    };
+    if let Some(google_signup) = pending_google_signup.as_ref() {
+        session_document.insert("google_sub", google_signup.google_sub.as_str());
+        session_document.insert("email", google_signup.email.as_str());
+    }
+    if let Err(error) = mongo.sessions.insert_one(session_document).await {
         if error.to_string().contains("E11000") {
+            if pending_google_signup.is_some() && error.to_string().contains("sessions_google_sub_unique") {
+                return Err(ApiError::new(StatusCode::CONFLICT, "identity_in_use", "That Google account is already connected to another profile."));
+            }
             return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is already bound to another session."));
         }
         return Err(ApiError::storage_unavailable());
@@ -1542,7 +1590,9 @@ async fn create_session(
         return Err(ApiError::new(StatusCode::CONFLICT, "username_taken", "That username is in use. Try another."));
     }
     guard.sessions.insert(token_hash, StoredSession {
-        profile: profile.clone(), email: String::new(), google_sub: None,
+        profile: profile.clone(),
+        email: pending_google_signup.as_ref().map(|signup| signup.email.clone()).unwrap_or_default(),
+        google_sub: pending_google_signup.map(|signup| signup.google_sub),
         ip_hash: request_ip, browser_hash: browser_hash.clone(),
         expires_at: now + Duration::from_secs(SESSION_TTL_SECONDS), last_seen: now,
     });
@@ -1552,6 +1602,10 @@ async fn create_session(
     let cookie = format!("sc_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}{secure}");
     let mut response = (StatusCode::CREATED, Json(json!({ "user": profile }))).into_response();
     response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| ApiError::storage_unavailable())?);
+    if google_signup_token.is_some() {
+        let clear_google_cookie = format!("sc_google_signup=; HttpOnly; SameSite=Lax; Path=/api/v1; Max-Age=0{}", if state.secure_cookie { "; Secure" } else { "" });
+        response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&clear_google_cookie).map_err(|_| ApiError::storage_unavailable())?);
+    }
     if existing_browser_token.is_none() {
         let browser_cookie = format!("sc_browser={browser_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000{secure}");
         response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&browser_cookie).map_err(|_| ApiError::storage_unavailable())?);
@@ -1604,14 +1658,32 @@ struct GoogleIdClaims {
     nonce: String,
 }
 
-async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn google_oauth_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<GoogleOAuthStartQuery>,
+) -> Result<Response, ApiError> {
     ensure_origin(&headers, &state)?;
     let client_id = state.google_client_id.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "google_unavailable", "Google sign-in is not configured yet."))?;
     state.google_client_secret.as_ref().ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "google_unavailable", "Google sign-in is not configured yet."))?;
-    let session_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let signup = match query.flow.as_deref() {
+        Some("signup") => true,
+        Some("link") | None => false,
+        Some(_) => return Err(ApiError::bad_request("invalid_oauth_flow", "Choose a supported Google sign-in flow.")),
+    };
+    let session_hash = if signup { None } else { Some(bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?) };
+    let existing_browser_token = browser_token_from_headers(&headers);
+    let new_browser_token = if signup && existing_browser_token.is_none() {
+        let mut bytes = [0u8; 32];
+        random_fill(&mut bytes).map_err(|_| ApiError::storage_unavailable())?;
+        Some(encode_hex(&bytes))
+    } else { None };
+    let rate_identity = session_hash.clone().unwrap_or_else(|| hash_token(
+        existing_browser_token.as_deref().or(new_browser_token.as_deref()).unwrap_or("signup"),
+    ));
     {
         let mut guard = state.inner.lock().await;
-        if !consume_rate_limit(&mut guard, &format!("google-oauth:{session_hash}"), 5, Duration::from_secs(15 * 60)) {
+        if !consume_rate_limit(&mut guard, &format!("google-oauth:{rate_identity}"), 5, Duration::from_secs(15 * 60)) {
             return Err(ApiError::rate_limited());
         }
     }
@@ -1620,8 +1692,10 @@ async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -
     {
         let mut guard = state.inner.lock().await;
         guard.google_oauth_states.retain(|_, value| value.expires_at > Instant::now());
+        guard.pending_google_signups.retain(|_, value| value.expires_at > Instant::now());
         guard.google_oauth_states.insert(oauth_state.clone(), GoogleOAuthState {
             session_hash,
+            signup,
             nonce: nonce.clone(),
             expires_at: Instant::now() + Duration::from_secs(10 * 60),
         });
@@ -1641,6 +1715,10 @@ async fn google_oauth_start(State(state): State<AppState>, headers: HeaderMap) -
     response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     let cookie = HeaderValue::from_str(&format!("sc_google_oauth={oauth_state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=600{}", if state.secure_cookie { "; Secure" } else { "" })).map_err(|_| ApiError::storage_unavailable())?;
     response.headers_mut().append(SET_COOKIE, cookie);
+    if let Some(browser_token) = new_browser_token {
+        let browser_cookie = HeaderValue::from_str(&format!("sc_browser={browser_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000{}", if state.secure_cookie { "; Secure" } else { "" })).map_err(|_| ApiError::storage_unavailable())?;
+        response.headers_mut().append(SET_COOKIE, browser_cookie);
+    }
     Ok(response)
 }
 
@@ -1654,18 +1732,18 @@ async fn google_oauth_callback(
     let Some(oauth_state) = query.state.as_deref().filter(|value| value.len() == 64) else { return google_oauth_redirect(&state, "state_invalid") };
     let cookie_state = cookie_value(&headers, "sc_google_oauth");
     if cookie_state.as_deref() != Some(oauth_state) { return google_oauth_redirect(&state, "state_invalid") }
-    if query.error.is_some() { return google_oauth_redirect(&state, "cancelled") }
-    let Some(code) = query.code.as_deref().filter(|value| !value.is_empty() && value.len() < 4096) else {
-        return google_oauth_redirect(&state, "oauth_failed");
-    };
-    let Some(session_hash) = bound_session_hash(&headers, &state).await else { return google_oauth_redirect(&state, "session_expired") };
+    let current_session_hash = bound_session_hash(&headers, &state).await;
     let oauth_context = {
         let mut guard = state.inner.lock().await;
         let Some(context) = guard.google_oauth_states.remove(oauth_state) else { return google_oauth_redirect(&state, "state_invalid") };
-        if context.expires_at <= Instant::now() || context.session_hash != session_hash {
+        if context.expires_at <= Instant::now() || context.session_hash != current_session_hash {
             return google_oauth_redirect(&state, "state_invalid");
         }
         context
+    };
+    if query.error.is_some() { return google_oauth_flow_redirect(&state, "cancelled", oauth_context.signup) }
+    let Some(code) = query.code.as_deref().filter(|value| !value.is_empty() && value.len() < 4096) else {
+        return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup);
     };
     let callback = format!("{}/api/v1/auth/google/callback", state.public_origin.trim_end_matches('/'));
     let token_response = match state.http_client.post("https://oauth2.googleapis.com/token")
@@ -1678,69 +1756,95 @@ async fn google_oauth_callback(
         ]).send().await {
         Ok(response) if response.status().is_success() => match response.json::<GoogleTokenResponse>().await {
             Ok(token) => token,
-            Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+            Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
         },
-        _ => return google_oauth_redirect(&state, "oauth_failed"),
+        _ => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     };
     let header = match decode_header(&token_response.id_token) {
         Ok(header) if header.alg == Algorithm::RS256 => header,
-        _ => return google_oauth_redirect(&state, "oauth_failed"),
+        _ => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     };
-    let Some(kid) = header.kid.as_deref() else { return google_oauth_redirect(&state, "oauth_failed") };
+    let Some(kid) = header.kid.as_deref() else { return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup) };
     let jwks = match state.http_client.get("https://www.googleapis.com/oauth2/v3/certs").send().await {
         Ok(response) if response.status().is_success() => match response.json::<JwkSet>().await {
             Ok(jwks) => jwks,
-            Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+            Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
         },
-        _ => return google_oauth_redirect(&state, "oauth_failed"),
+        _ => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     };
     let Some(jwk) = jwks.keys.iter().find(|key| key.common.key_id.as_deref() == Some(kid)) else {
-        return google_oauth_redirect(&state, "oauth_failed");
+        return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup);
     };
     let decoding_key = match DecodingKey::from_jwk(jwk) {
         Ok(key) => key,
-        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+        Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     };
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[client_id.as_str()]);
     validation.set_issuer(&["https://accounts.google.com", "accounts.google.com"]);
     let claims = match decode::<GoogleIdClaims>(&token_response.id_token, &decoding_key, &validation) {
         Ok(token) => token.claims,
-        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+        Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     };
     if claims.iss != "https://accounts.google.com" && claims.iss != "accounts.google.com" {
-        return google_oauth_redirect(&state, "oauth_failed");
+        return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup);
     }
     if claims.aud.as_str() != client_id.as_str() || claims.exp <= unix_now() || claims.nonce != oauth_context.nonce
         || claims.sub.is_empty() || claims.email.is_empty() {
-        return google_oauth_redirect(&state, "oauth_failed");
+        return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup);
     }
-    if !claims.email_verified { return google_oauth_redirect(&state, "email_unverified") }
-    let Some(mongo) = state.mongo.as_ref() else { return google_oauth_redirect(&state, "oauth_failed") };
+    if !claims.email_verified { return google_oauth_flow_redirect(&state, "email_unverified", oauth_context.signup) }
+    let Some(mongo) = state.mongo.as_ref() else { return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup) };
     if mongo.sessions.delete_many(doc! {
         "google_sub": &claims.sub,
         "expires_at": { "$lte": DateTime::now() },
     }).await.is_err() {
-        return google_oauth_redirect(&state, "oauth_failed");
+        return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup);
     }
-    match mongo.sessions.find_one(doc! {
-        "google_sub": &claims.sub,
-        "expires_at": { "$gt": DateTime::now() },
-        "_id": { "$ne": &session_hash },
-    }).await {
-        Ok(Some(_)) => return google_oauth_redirect(&state, "identity_in_use"),
+    let existing_identity = if let Some(session_hash) = oauth_context.session_hash.as_deref() {
+        mongo.sessions.find_one(doc! {
+            "google_sub": &claims.sub,
+            "expires_at": { "$gt": DateTime::now() },
+            "_id": { "$ne": session_hash },
+        }).await
+    } else {
+        mongo.sessions.find_one(doc! {
+            "google_sub": &claims.sub,
+            "expires_at": { "$gt": DateTime::now() },
+        }).await
+    };
+    match existing_identity {
+        Ok(Some(_)) => return google_oauth_flow_redirect(&state, "identity_in_use", oauth_context.signup),
         Ok(None) => {},
-        Err(_) => return google_oauth_redirect(&state, "oauth_failed"),
+        Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
     }
+    let email = claims.email.trim().to_ascii_lowercase();
+    if oauth_context.signup {
+        let ticket = match random_secret_hex() {
+            Ok(ticket) => ticket,
+            Err(_) => return google_oauth_flow_redirect(&state, "oauth_failed", oauth_context.signup),
+        };
+        let ticket_hash = hash_token(&ticket);
+        {
+            let mut guard = state.inner.lock().await;
+            guard.pending_google_signups.retain(|_, value| value.expires_at > Instant::now());
+            guard.pending_google_signups.insert(ticket_hash, PendingGoogleSignup {
+                google_sub: claims.sub,
+                email,
+                expires_at: Instant::now() + Duration::from_secs(10 * 60),
+            });
+        }
+        return google_signup_redirect(&state, &ticket);
+    }
+    let Some(session_hash) = oauth_context.session_hash.as_deref() else { return google_oauth_redirect(&state, "session_expired") };
     {
         let guard = state.inner.lock().await;
-        let Some(session) = guard.sessions.get(&session_hash) else { return google_oauth_redirect(&state, "session_expired") };
+        let Some(session) = guard.sessions.get(session_hash) else { return google_oauth_redirect(&state, "session_expired") };
         if session.google_sub.as_deref().is_some_and(|previous| previous != claims.sub) {
             return google_oauth_redirect(&state, "identity_already_linked");
         }
     }
-    let email = claims.email.trim().to_ascii_lowercase();
-    match mongo.sessions.update_one(doc! { "_id": &session_hash }, doc! { "$set": {
+    match mongo.sessions.update_one(doc! { "_id": session_hash }, doc! { "$set": {
         "email": &email,
         "google_sub": &claims.sub,
     } }).await {
@@ -1748,11 +1852,39 @@ async fn google_oauth_callback(
         Err(error) if error.to_string().contains("E11000") => return google_oauth_redirect(&state, "identity_in_use"),
         _ => return google_oauth_redirect(&state, "oauth_failed"),
     }
-    if let Some(session) = state.inner.lock().await.sessions.get_mut(&session_hash) {
+    if let Some(session) = state.inner.lock().await.sessions.get_mut(session_hash) {
         session.email = email;
         session.google_sub = Some(claims.sub);
     }
     google_oauth_redirect(&state, "linked")
+}
+
+fn google_signup_redirect(state: &AppState, ticket: &str) -> Response {
+    let mut response = (StatusCode::FOUND, [(axum::http::header::LOCATION, "/chat?google_signup=ready".to_string())]).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    let secure = if state.secure_cookie { "; Secure" } else { "" };
+    let clear_oauth = format!("sc_google_oauth=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=0{secure}");
+    let signup_cookie = format!("sc_google_signup={ticket}; HttpOnly; SameSite=Lax; Path=/api/v1; Max-Age=600{secure}");
+    if let Ok(cookie) = HeaderValue::from_str(&clear_oauth) { response.headers_mut().append(SET_COOKIE, cookie); }
+    if let Ok(cookie) = HeaderValue::from_str(&signup_cookie) { response.headers_mut().append(SET_COOKIE, cookie); }
+    response
+}
+
+fn google_oauth_flow_redirect(state: &AppState, result: &str, signup: bool) -> Response {
+    if !signup { return google_oauth_redirect(state, result) }
+    let location = format!("/chat?google_signup={result}");
+    let mut response = (StatusCode::FOUND, [(axum::http::header::LOCATION, location)]).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    let secure = if state.secure_cookie { "; Secure" } else { "" };
+    for cookie in [
+        format!("sc_google_oauth=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=0{secure}"),
+        format!("sc_google_signup=; HttpOnly; SameSite=Lax; Path=/api/v1; Max-Age=0{secure}"),
+    ] {
+        if let Ok(cookie) = HeaderValue::from_str(&cookie) { response.headers_mut().append(SET_COOKIE, cookie); }
+    }
+    response
 }
 
 fn google_oauth_redirect(state: &AppState, result: &str) -> Response {

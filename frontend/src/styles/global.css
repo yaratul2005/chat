@@ -72,6 +72,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .profile-photo-copy p, .profile-locked-section > p { margin: 4px 0 12px; color: var(--muted); font-size: 11px; }
 .profile-photo-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .profile-secondary-button { min-height: 38px; display: inline-flex; align-items: center; padding: 0 13px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--text); background: transparent; font-size: 11px; font-weight: 650; cursor: pointer; }
+.google-button-icon { width: 15px; height: 15px; margin-right: 7px; }
+.google-continue-button img { width: 17px; height: 17px; }
+.profile-verification-icon.google-icon img { width: 24px; height: 24px; }
 .profile-secondary-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 .profile-secondary-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
 .profile-text-button { min-height: 38px; padding: 0; border: 0; color: var(--muted); background: transparent; font-size: 11px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
@@ -251,6 +254,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .profile-modal form > .primary-button { width: 100%; justify-content: space-between; padding: 0 18px; }
 .profile-modal form > .primary-button span { font-size: 18px; font-weight: 400; }
 .profile-modal { max-height: calc(100dvh - 24px); overflow-y: auto; }
+.signup-methods { display: grid; gap: 10px; margin-top: 22px; }
+.signup-method-card { width: 100%; min-height: 72px; display: flex; align-items: center; gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 15px; color: var(--text); text-align: left; background: var(--bg); cursor: pointer; transition: background var(--fast), border-color var(--fast), transform var(--fast); }
+.signup-method-card:hover { transform: translateY(-1px); border-color: var(--text); background: var(--surface); }
+.signup-method-icon { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 13px; color: var(--text); background: var(--surface); }
+.signup-method-icon img { width: 22px; height: 22px; }
+.signup-method-copy { min-width: 0; flex: 1; display: grid; gap: 3px; }
+.signup-method-copy strong { font-size: 12px; font-weight: 700; }
+.signup-method-copy small { color: var(--muted); font-size: 10px; line-height: 1.45; }
+.signup-method-arrow { font-size: 17px; }
+.signup-method-note { margin: 14px 0 0 !important; font-size: 10px !important; }
+.signup-back-button { min-height: 44px; margin: -5px 0 13px; padding: 0; border: 0; color: var(--muted); background: transparent; font-size: 11px; font-weight: 600; cursor: pointer; }
 .turnstile-wrap { min-height: 65px; display: flex; justify-content: center; margin: 0 0 12px; }
 .turnstile-widget { min-height: 65px; }
 .turnstile-message { align-self: center; margin: 0; color: var(--danger); font-size: 10px; line-height: 1.5; text-align: center; }
@@ -477,4 +491,3 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 
 .profile-page-success { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--online) 40%, transparent); border-radius: 10px; color: var(--online); font-size: 12px; }
-.profile-verification-icon.google-icon { color: #4285f4; font-family: Arial, sans-serif; font-size: 25px; font-weight: 700; }

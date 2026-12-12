@@ -123,6 +123,8 @@ export function App() {
   const [reportOpen, setReportOpen] = useState(false);
   const [reported, setReported] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [signupMethod, setSignupMethod] = useState<'choose' | 'guest' | 'google-verified'>('choose');
+  const [googleSignupBusy, setGoogleSignupBusy] = useState(false);
   const [profileLoading, setProfileLoading] = useState(true);
   const [showLoadingScreen, setShowLoadingScreen] = useState(true);
   const [profileSaving, setProfileSaving] = useState(false);
@@ -241,6 +243,19 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    const googleSignupResult = new URLSearchParams(window.location.search).get('google_signup');
+    if (googleSignupResult) {
+      window.history.replaceState({}, '', window.location.pathname);
+      if (googleSignupResult === 'ready') setSignupMethod('google-verified');
+      else {
+        const messages: Record<string, string> = {
+          cancelled: 'Google sign-in was cancelled. You can continue as a guest or try again.',
+          identity_in_use: 'That Google account is already connected to another profile.',
+          email_unverified: 'Choose a Google account with a verified email address.',
+        };
+        setNotice(messages[googleSignupResult] ?? 'Google sign-in could not be completed. Please try again.');
+      }
+    }
     fetch('/api/v1/me', { credentials: 'same-origin' })
       .then(async (response) => {
         if (!response.ok) throw new Error('No active session');
@@ -471,9 +486,27 @@ export function App() {
     }, 1500);
   }
 
+  async function beginGoogleSignup() {
+    setProfileError('');
+    setGoogleSignupBusy(true);
+    try {
+      const response = await fetch('/api/v1/auth/google/start?flow=signup', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+      const result = await readApiJson<{ authorization_url?: string; error?: { message?: string } }>(response);
+      if (!response.ok || !result.authorization_url || new URL(result.authorization_url).origin !== 'https://accounts.google.com') {
+        throw new Error(result.error?.message ?? 'Google sign-in could not be started. Please try again later.');
+      }
+      window.location.assign(result.authorization_url);
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : 'Google sign-in could not be started. Please try again later.');
+    } finally {
+      setGoogleSignupBusy(false);
+    }
+  }
+
   function startProfile(event: FormEvent) {
     event.preventDefault();
-    if (!sessionUser && !signupTurnstileToken) {
+    const needsTurnstile = !sessionUser && signupMethod !== 'google-verified';
+    if (needsTurnstile && !signupTurnstileToken) {
       setProfileError('Complete the Cloudflare security check before continuing.');
       return;
     }
@@ -484,7 +517,7 @@ export function App() {
       method: sessionUser ? 'PUT' : 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true, ...(!sessionUser ? { turnstile_token: signupTurnstileToken } : {}) }),
+      body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true, ...(!sessionUser && signupMethod !== 'google-verified' ? { turnstile_token: signupTurnstileToken } : {}) }),
     }).then(async (response) => {
       const result = await readApiJson<{ user?: ServerProfile; error?: { message?: string } }>(response);
       if (!response.ok || !result.user) throw new Error(result.error?.message ?? 'Could not save your profile.');
@@ -496,6 +529,7 @@ export function App() {
       localStorage.setItem('strangerchat-profile-age', String(result.user.age));
       localStorage.setItem('strangerchat-profile-gender', result.user.gender);
       setProfileOpen(false);
+      setSignupMethod('choose');
       setNotice(`Welcome, ${result.user.username}`);
     }).catch((error) => {
       setProfileError(error instanceof Error ? error.message : 'Could not save your profile.');
@@ -607,7 +641,7 @@ export function App() {
       {!filterInbox && <span className="mobile-nav-center-indicator" aria-hidden="true" />}
     </nav>
 
-    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">Good conversations<br />start with hello.</h2><p>Choose a name and we'll find a friendly face to start with. You can stay anonymous.</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" disabled={Boolean(sessionUser)} aria-describedby="profile-name-note" /><small className="profile-name-note" id="profile-name-note">{sessionUser ? 'This username is permanent. Only an administrator can delete your profile.' : 'Choose carefully: usernames cannot be changed after you create your profile.'}</small><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{!sessionUser && <div className="turnstile-wrap">{turnstileConfig?.enabled && turnstileConfig.site_key ? <TurnstileWidget key={signupWidgetKey} siteKey={turnstileConfig.site_key} action="signup" onToken={setSignupTurnstileToken} onError={() => setProfileError('Cloudflare verification could not load. Please refresh and try again.')} /> : <p className="turnstile-message">{turnstileConfig ? 'Cloudflare bot protection is not configured. Please try again later.' : 'Loading security check…'}</p>}</div>}{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving || (!sessionUser && (!turnstileConfig?.enabled || !signupTurnstileToken))}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Session stays available for 29 days after your last activity; chat history is kept for up to 24 hours.</div></section></div>}
+    {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span>{!sessionUser && signupMethod === 'choose' ? <><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">How would you like to join?</h2><p>Chat anonymously as a guest, or use Google to verify your account and unlock profile editing.</p><div className="signup-methods"><button className="signup-method-card" type="button" onClick={() => { setSignupMethod('guest'); setProfileError(''); }}><span className="signup-method-icon"><UserRound size={20} aria-hidden="true" /></span><span className="signup-method-copy"><strong>Continue as a guest</strong><small>Start chatting without linking an account.</small></span><span className="signup-method-arrow" aria-hidden="true">→</span></button><button className="signup-method-card" type="button" disabled={googleSignupBusy} onClick={() => void beginGoogleSignup()}><span className="signup-method-icon"><img src="/google.svg" alt="" /></span><span className="signup-method-copy"><strong>{googleSignupBusy ? 'Opening Google…' : 'Continue with Google'}</strong><small>Verify your email, then create your chat profile.</small></span><span className="signup-method-arrow" aria-hidden="true">→</span></button></div>{profileError && <p className="field-error" role="alert">{profileError}</p>}<p className="signup-method-note">Your chat profile stays linked to this browser session. Google verification does not restore a session after it expires.</p></> : <><button className="signup-back-button" type="button" onClick={() => { setSignupMethod('choose'); setProfileError(''); }} hidden={Boolean(sessionUser) || signupMethod !== 'guest'}>← Choose another option</button><span className="eyebrow">{signupMethod === 'google-verified' && !sessionUser ? 'GOOGLE VERIFIED' : 'Welcome to strangerchat'}</span><h2 id="profile-title">{signupMethod === 'google-verified' && !sessionUser ? <>Finish your profile<br />and say hello.</> : <>Good conversations<br />start with hello.</>}</h2><p>{signupMethod === 'google-verified' && !sessionUser ? 'Your Google account is verified. Choose your username, age, and gender to complete account creation.' : 'Choose a name and we’ll find a friendly face to start with. You can stay anonymous.'}</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" disabled={Boolean(sessionUser)} aria-describedby="profile-name-note" /><small className="profile-name-note" id="profile-name-note">{sessionUser ? 'This username is permanent. Only an administrator can delete your profile.' : 'Choose carefully: usernames cannot be changed after you create your profile.'}</small><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{!sessionUser && signupMethod !== 'google-verified' && <div className="turnstile-wrap">{turnstileConfig?.enabled && turnstileConfig.site_key ? <TurnstileWidget key={signupWidgetKey} siteKey={turnstileConfig.site_key} action="signup" onToken={setSignupTurnstileToken} onError={() => setProfileError('Cloudflare verification could not load. Please refresh and try again.')} /> : <p className="turnstile-message">{turnstileConfig ? 'Cloudflare bot protection is not configured. Please try again later.' : 'Loading security check…'}</p>}</div>}{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving || (!sessionUser && signupMethod !== 'google-verified' && (!turnstileConfig?.enabled || !signupTurnstileToken))}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : signupMethod === 'google-verified' ? 'Create account' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Session stays available for 29 days after your last activity; chat history is kept for up to 24 hours.</div></>}</section></div>}
 
     {reportOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReportOpen(false); }}><section className="modal-card report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title"><button className="modal-close icon-button" aria-label="Close report dialog" onClick={() => setReportOpen(false)}><Icon name="close" /></button>{reported ? <><span className="report-success"><Icon name="check" /></span><span className="eyebrow">Thanks for helping keep chat safe</span><h2 id="report-title">Report received</h2><p>Your report has been saved for moderation review. Reports that someone may be under 18 immediately restrict that account pending review.</p><div className="report-actions"><button className="secondary-button" onClick={blockActivePerson}>Block {activePerson.name}</button><button className="primary-button" onClick={() => setReportOpen(false)}>Done</button></div></> : <><span className="modal-mark report-mark"><Icon name="flag" /></span><span className="eyebrow">Help keep this community safe</span><h2 id="report-title">Report {activePerson.name}</h2><p>Choose the reason that best describes what happened. Reports are private.</p><form onSubmit={submitReport}><fieldset className="reason-list"><legend className="sr-only">Reason for report</legend>{['Inappropriate messages', 'Harassment or bullying', 'Looks under 18', 'Spam or scam', 'Something else'].map((reason, index) => <label key={reason}><input type="radio" name="reason" value={reason} required defaultChecked={index === 0} /><span>{reason}</span></label>)}</fieldset><label className="field-label" htmlFor="report-note">Additional details (optional)</label><textarea className="text-field report-note" id="report-note" value={reportNote} onChange={(event) => setReportNote(event.target.value)} maxLength={1000} rows={3} placeholder="Share relevant context" />{reportError && <p className="field-error" role="alert">{reportError}</p>}<button className="primary-button report-submit" type="submit" disabled={reportSaving}>{reportSaving ? 'Sending…' : 'Send report'}</button></form></>}</section></div>}
 
