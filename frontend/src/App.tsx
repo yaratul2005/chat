@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import emojiFlags from 'emoji-flags';
+import { House, LifeBuoy, MessageCircle, Settings2, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
 
 type Gender = 'Male' | 'Female';
@@ -596,12 +597,12 @@ export function App() {
     </main>
 
     <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
-      <button className="mobile-nav-item" onClick={() => window.location.assign('/profile')} aria-label="Profile"><Icon name="user" size={21} /></button>
-      <button className={`mobile-nav-item${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><Icon name="chat" size={21} />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
+      <button className="mobile-nav-item" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+      <button className={`mobile-nav-item${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
       <span className="mobile-nav-spacer" aria-hidden="true" />
-      <button className="mobile-nav-item" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Icon name="settings" size={21} /></button>
-      <a className="mobile-nav-item" href="/contact" aria-label="Support"><Icon name="support" size={21} /></a>
-      <button className={`mobile-nav-home${!filterInbox ? ' mobile-nav-home-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); setMobileChatOpen(false); }} aria-label="Home, discover people" aria-current={!filterInbox ? 'page' : undefined}><Icon name="home" size={23} /></button>
+      <button className="mobile-nav-item" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+      <a className="mobile-nav-item" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>
+      <button className={`mobile-nav-home${!filterInbox ? ' mobile-nav-home-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); setMobileChatOpen(false); }} aria-label="Home, discover people" aria-current={!filterInbox ? 'page' : undefined}><House size={22} strokeWidth={1.8} aria-hidden="true" /></button>
       {!filterInbox && <span className="mobile-nav-center-indicator" aria-hidden="true" />}
     </nav>
 
