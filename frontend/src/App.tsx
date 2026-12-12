@@ -597,11 +597,12 @@ export function App() {
     </main>
 
     <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
-      <button className="mobile-nav-item" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-      <button className={`mobile-nav-item${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
+      <span className="mobile-nav-curve" aria-hidden="true" />
+      <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+      <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setInboxHasNewMessage(false); setMobileChatOpen(false); }} aria-label={inboxHasNewMessage ? `Inbox, ${unreadTotal} unread` : `Inbox, ${unreadTotal} conversations`} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className="mobile-nav-badge">{unreadTotal > 9 ? '9+' : unreadTotal}</span>}{filterInbox && <i className="mobile-nav-indicator" />}</button>
       <span className="mobile-nav-spacer" aria-hidden="true" />
-      <button className="mobile-nav-item" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-      <a className="mobile-nav-item" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>
+      <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+      <a className="mobile-nav-item mobile-nav-support" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>
       <button className={`mobile-nav-home${!filterInbox ? ' mobile-nav-home-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); setMobileChatOpen(false); }} aria-label="Home, discover people" aria-current={!filterInbox ? 'page' : undefined}><House size={22} strokeWidth={1.8} aria-hidden="true" /></button>
       {!filterInbox && <span className="mobile-nav-center-indicator" aria-hidden="true" />}
     </nav>

@@ -389,18 +389,25 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .modal-card { padding: 28px 23px 22px; border-radius: 22px; }
   .modal-mark { margin-bottom: 18px; }
   .toast { right: 12px; bottom: calc(92px + env(safe-area-inset-bottom)); left: 12px; max-width: none; }
-  .mobile-bottom-nav { position: fixed; right: 0; bottom: calc(16px + env(safe-area-inset-bottom)); left: 0; z-index: 12; isolation: isolate; width: min(88vw, 360px); height: 64px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center; margin: 0 auto; padding: 5px 8px; border-radius: var(--radius-full); color: var(--muted); background: transparent; }
+  .mobile-bottom-nav { --nav-curve-x: 50%; position: fixed; right: 0; bottom: calc(16px + env(safe-area-inset-bottom)); left: 0; z-index: 12; isolation: isolate; width: min(88vw, 360px); height: 64px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center; margin: 0 auto; padding: 5px 8px; border-radius: var(--radius-full); color: var(--muted); background: transparent; }
+  .mobile-bottom-nav:has(.mobile-nav-inbox[aria-current="page"]) { --nav-curve-x: 31%; }
+  .mobile-bottom-nav:has(.mobile-nav-profile:is(:hover, :focus-visible)) { --nav-curve-x: 12%; }
+  .mobile-bottom-nav:has(.mobile-nav-inbox:is(:hover, :focus-visible)) { --nav-curve-x: 31%; }
+  .mobile-bottom-nav:has(.mobile-nav-settings:is(:hover, :focus-visible)) { --nav-curve-x: 69%; }
+  .mobile-bottom-nav:has(.mobile-nav-support:is(:hover, :focus-visible)) { --nav-curve-x: 88%; }
+  .mobile-bottom-nav:has(.mobile-nav-home:is(:hover, :focus-visible)), .mobile-bottom-nav:has(.mobile-nav-home[aria-current="page"]) { --nav-curve-x: 50%; }
   .mobile-bottom-nav::before { position: absolute; z-index: 0; inset: 0; border: 1px solid color-mix(in srgb, var(--line) 58%, transparent); border-radius: inherit; background: color-mix(in srgb, var(--surface-raised) 86%, transparent); box-shadow: 0 4px 16px color-mix(in srgb, var(--text) 12%, transparent); content: ''; pointer-events: none; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
-  .mobile-nav-item { position: relative; z-index: 1; width: 44px; height: 44px; display: grid; place-self: center; place-items: center; padding: 0; border: 0; border-radius: 50%; color: var(--muted); background: transparent; text-decoration: none; cursor: pointer; transition: color var(--base), background var(--base), transform var(--fast); }
-  .mobile-nav-item:hover { transform: translateY(-1px); color: var(--text); background: var(--surface); }
+  .mobile-nav-curve { position: absolute; z-index: 1; top: -9px; left: var(--nav-curve-x); width: 72px; height: 43px; transform: translateX(-50%); border: 1px solid color-mix(in srgb, var(--line) 54%, transparent); border-bottom: 0; border-radius: 50% 50% 24% 24% / 72% 72% 28% 28%; background: color-mix(in srgb, var(--surface-raised) 86%, transparent); box-shadow: 0 -3px 10px color-mix(in srgb, var(--text) 9%, transparent); pointer-events: none; transition: left 240ms cubic-bezier(.2,.8,.2,1); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+  .mobile-nav-item { position: relative; z-index: 2; width: 44px; height: 44px; display: grid; place-self: center; place-items: center; padding: 0; border: 0; border-radius: 50%; color: var(--muted); background: transparent; text-decoration: none; cursor: pointer; transition: color var(--base), background var(--base), transform var(--fast); }
+  .mobile-nav-item:hover, .mobile-nav-item:focus-visible { transform: translateY(-4px); color: var(--text); background: var(--surface); }
   .mobile-nav-item:focus-visible { color: var(--text); background: var(--surface); }
   .mobile-nav-item:active { transform: scale(.94); }
-  .mobile-nav-item.mobile-nav-active { color: var(--text); background: var(--surface); }
+  .mobile-nav-item.mobile-nav-active { transform: translateY(-3px); color: var(--text); background: var(--surface); }
   .mobile-nav-item:focus-visible, .mobile-nav-home:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
   .mobile-nav-badge { position: absolute; top: 1px; right: 0; min-width: 17px; height: 17px; display: grid; place-items: center; padding: 0 4px; border: 2px solid var(--surface-raised); border-radius: var(--radius-full); color: var(--on-danger); background: var(--danger); font-size: 9px; font-weight: 700; }
   .mobile-nav-indicator, .mobile-nav-center-indicator { position: absolute; bottom: 1px; width: 4px; height: 4px; border-radius: 50%; background: var(--online); }
   .mobile-nav-spacer { position: relative; z-index: 1; width: 44px; height: 44px; place-self: center; }
-  .mobile-nav-home { position: absolute; z-index: 2; top: -18px; left: 50%; width: 58px; height: 58px; display: grid; place-items: center; padding: 0; transform: translateX(-50%); border: 4px solid var(--bg); border-radius: 50%; color: var(--on-action); background: var(--action); box-shadow: 0 3px 10px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; transition: color var(--base), background var(--base), transform var(--fast); }
+  .mobile-nav-home { position: absolute; z-index: 3; top: -18px; left: 50%; width: 58px; height: 58px; display: grid; place-items: center; padding: 0; transform: translateX(-50%); border: 4px solid var(--bg); border-radius: 50%; color: var(--on-action); background: var(--action); box-shadow: 0 3px 10px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; transition: color var(--base), background var(--base), transform var(--fast); }
   .mobile-nav-home:hover { transform: translate(-50%, -1px); }
   .mobile-nav-home:active { transform: translateX(-50%) scale(.95); }
   .mobile-nav-center-indicator { bottom: 4px; left: calc(50% - 2px); z-index: 1; }
