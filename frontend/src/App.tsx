@@ -4,7 +4,7 @@ import { House, LifeBuoy, MessageCircle, Settings2, UserRound } from 'lucide-rea
 import TurnstileWidget from './components/TurnstileWidget';
 
 type Gender = 'Male' | 'Female';
-type Message = { id: number; text: string; from: 'me' | 'them'; time: string; read?: boolean; clientId?: string; sending?: boolean; failed?: boolean; uncertain?: boolean };
+type Message = { id: number; text: string; from: 'me' | 'them'; time: string; read?: boolean; clientId?: string; sending?: boolean; failed?: boolean; uncertain?: boolean; delivered?: boolean };
 type Person = {
   id: number; name: string; username: string; age: number; gender: Gender; country: string; countryCode: string; bio: string; relationship: string;
   avatarVersion: number;
@@ -46,8 +46,9 @@ function countryFlagEmoji(countryCode: string) {
 type ChatEvent =
   | { type: 'presence'; users: ServerProfile[]; online_count: number }
   | { type: 'chat_started'; session_id: string; peer: ServerProfile }
-  | { type: 'message'; from: 'peer'; message_id: number; text: string; ts: number }
+  | { type: 'message'; from: 'peer'; sender_id: number; message_id: number; text: string; ts: number }
   | { type: 'message_sent'; client_id: string; message_id: number; ts: number }
+  | { type: 'message_delivered'; message_id: number }
   | { type: 'typing'; is_typing: boolean }
   | { type: 'peer_left' }
   | { type: 'session_ended' }
@@ -113,6 +114,8 @@ export function App() {
   const [hasSentMessage, setHasSentMessage] = useState(false);
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
+  const chatBodyRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef(true);
   const pendingTargetRef = useRef<number | undefined>(undefined);
   const activeChatTargetRef = useRef<number | undefined>(undefined);
   const directoryHasLoadedRef = useRef(false);
@@ -248,6 +251,11 @@ export function App() {
   useEffect(() => {
     if (!filterInbox) setOnlineUserCount(onlinePeople.length);
   }, [onlinePeople, filterInbox]);
+
+  useEffect(() => {
+    const chatBody = chatBodyRef.current;
+    if (chatBody && shouldAutoScrollRef.current) chatBody.scrollTop = chatBody.scrollHeight;
+  }, [chatMessages, strangerTyping]);
 
   useEffect(() => {
     let active = true;
@@ -425,6 +433,7 @@ export function App() {
         setDirectoryError('');
       } else if (data.type === 'chat_started') {
         const peer = toPerson(data.peer);
+        shouldAutoScrollRef.current = true;
         activeChatTargetRef.current = peer.id;
         pendingTargetRef.current = undefined;
         setDirectChatOpen(true);
@@ -447,9 +456,18 @@ export function App() {
         setChatMessages((current) => current.some((message) => message.id === data.message_id)
           ? current
           : [...current, { id: data.message_id, text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
+        window.requestAnimationFrame(() => {
+          if (socketRef.current === socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'message_received', message_id: data.message_id, sender_id: data.sender_id }));
+          }
+        });
       } else if (data.type === 'message_sent') {
         setChatMessages((current) => current.map((message) => message.clientId === data.client_id
           ? { ...message, id: data.message_id, time: formatTimestamp(data.ts), sending: false }
+          : message));
+      } else if (data.type === 'message_delivered') {
+        setChatMessages((current) => current.map((message) => message.id === data.message_id
+          ? { ...message, delivered: true }
           : message));
       } else if (data.type === 'typing') {
         setStrangerTyping(data.is_typing);
@@ -506,6 +524,7 @@ export function App() {
     setStrangerTyping(false);
     setChatPeer(directoryPeople.find((person) => person.id === targetUserId) ?? selectedPerson);
     setChatMessages([]);
+    shouldAutoScrollRef.current = true;
     setChatStatus('connecting');
     pendingTargetRef.current = targetUserId;
     activeChatTargetRef.current = targetUserId;
@@ -659,11 +678,14 @@ export function App() {
           <div className="conversation-actions">{directChatOpen && chatStatus === 'connected' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}{directChatOpen && <button className="safety-action" disabled={chatStatus !== 'connected'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
-        <div className="chat-body" aria-live="polite">
+        <div className="chat-body" ref={chatBodyRef} onScroll={(event) => {
+          const element = event.currentTarget;
+          shouldAutoScrollRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+        }} aria-live="polite">
           <div className="day-divider"><span />Today<span /></div>
           {activePerson.messages.map((message) => <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
             {message.from === 'them' && <Avatar person={activePerson} small />}
-            <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && (message.sending ? <span aria-label="Sending"> · Sending</span> : message.failed ? <span className="message-failed" role="status"> · Not sent</span> : message.uncertain ? <span role="status"> · Delivery unknown</span> : <span className={message.read ? 'message-read' : ''} aria-label={message.read ? 'Read' : 'Sent'}><Icon name="check" size={13} /></span>)}</span></div>
+            <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && (message.sending ? <span aria-label="Sending"> · Sending</span> : message.failed ? <span className="message-failed" role="status"> · Not sent</span> : message.uncertain ? <span role="status"> · Delivery unknown</span> : message.delivered ? <span className="message-read" aria-label="Delivered"> · Delivered <Icon name="check" size={13} /></span> : <span aria-label="Saved by server"> · Saved <Icon name="check" size={13} /></span>)}</span></div>
           </div>)}
           {strangerTyping && <div className="typing-indicator"><Avatar person={activePerson} small /><span><i /><i /><i /></span><em>{chatPeer?.name ?? 'They'} are typing</em></div>}
           {!directChatOpen && <div className="conversation-empty"><span className="empty-icon"><Icon name="people" /></span><strong>Choose someone from the users list</strong><p>See who's online, then open their profile to start a direct chat.</p></div>}

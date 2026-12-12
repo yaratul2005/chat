@@ -149,6 +149,7 @@ enum ClientEvent {
         #[serde(default)]
         client_id: String,
     },
+    MessageReceived { message_id: u64, sender_id: UserId },
     Typing { is_typing: bool },
     Ping,
 }
@@ -161,8 +162,9 @@ enum ServerEvent {
         session_id: String,
         peer: Profile,
     },
-    Message { from: &'static str, message_id: u64, text: String, ts: u64 },
+    Message { from: &'static str, sender_id: UserId, message_id: u64, text: String, ts: u64 },
     MessageSent { client_id: String, message_id: u64, ts: u64 },
+    MessageDelivered { message_id: u64 },
     Typing { is_typing: bool },
     PeerLeft,
     SessionEnded,
@@ -2517,7 +2519,15 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             let sent_at = unix_now();
             send_event(&mut guard, client_id, ServerEvent::MessageSent { client_id: message_client_id, message_id, ts: sent_at });
             if guard.pairs.get(&client_id) == Some(&prepared.0) {
-                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "peer", message_id, text: trimmed.to_string(), ts: sent_at });
+                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "peer", sender_id: prepared.1.id, message_id, text: trimmed.to_string(), ts: sent_at });
+            }
+        }
+        ClientEvent::MessageReceived { message_id, sender_id } => {
+            let mut guard = state.inner.lock().await;
+            if let Some(peer_id) = guard.pairs.get(&client_id).copied() {
+                if guard.clients.get(&peer_id).is_some_and(|peer| peer.user_id == sender_id) {
+                    send_event(&mut guard, peer_id, ServerEvent::MessageDelivered { message_id });
+                }
             }
         }
         ClientEvent::Typing { is_typing } => {
