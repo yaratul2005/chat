@@ -354,7 +354,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .directory, .conversation { position: absolute; inset: 0; height: 100%; }
   .directory { border-right: 0; }
   .directory-hidden { display: none; }
-  .directory-header { padding: 12px 12px 8px; }
+  .directory-header { display: none; }
   .interest-picker { display: none; }
   .directory-heading { align-items: flex-end; }
   .directory h1 { font-size: 24px; }
