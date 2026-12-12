@@ -45,7 +45,7 @@ function countryFlagEmoji(countryCode: string) {
 
 type ChatEvent =
   | { type: 'presence'; users: ServerProfile[]; online_count: number }
-  | { type: 'chat_started'; session_id: string; peer: ServerProfile }
+  | { type: 'chat_started'; session_id: string; peer: ServerProfile; request_id?: string }
   | { type: 'message'; from: 'peer'; sender_id: number; message_id: number; text: string; ts: number }
   | { type: 'message_sent'; client_id: string; message_id: number; ts: number }
   | { type: 'message_delivered'; message_id: number; recipient_id: number }
@@ -120,6 +120,7 @@ export function App() {
   const pendingTargetRef = useRef<number | undefined>(undefined);
   const activeChatTargetRef = useRef<number | undefined>(undefined);
   const requestedTargetRef = useRef<number | undefined>(undefined);
+  const chatRequestIdRef = useRef('');
   const outgoingTextRef = useRef(new Map<string, { text: string; targetUserId: number }>());
   const retryMessagesRef = useRef(new Map<string, { text: string; targetUserId: number }>());
   const directoryHasLoadedRef = useRef(false);
@@ -160,6 +161,14 @@ export function App() {
   const [reportError, setReportError] = useState('');
   const [reportSaving, setReportSaving] = useState(false);
 
+  function requestDirectChat(socket: WebSocket, targetUserId: number) {
+    const requestId = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    chatRequestIdRef.current = requestId;
+    socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId, request_id: requestId }));
+  }
+
   useEffect(() => {
     if (profileLoading) return;
     const timer = window.setTimeout(() => setShowLoadingScreen(false), 220);
@@ -195,7 +204,7 @@ export function App() {
           pendingTargetRef.current = undefined;
           requestedTargetRef.current = targetUserId;
           setChatStatus('connecting');
-          socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
+          requestDirectChat(socket, targetUserId);
         }
         heartbeatTimer = window.setInterval(() => {
           if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
@@ -487,10 +496,11 @@ export function App() {
           && requestedTargetRef.current !== desiredPeerId) {
           requestedTargetRef.current = desiredPeerId;
           setChatStatus('connecting');
-          liveSocket.send(JSON.stringify({ type: 'start_chat', target_user_id: desiredPeerId }));
+          requestDirectChat(liveSocket, desiredPeerId);
         }
       } else if (data.type === 'chat_started') {
         const peer = toPerson(data.peer);
+        if (activeChatTargetRef.current !== peer.id || (data.request_id && data.request_id !== chatRequestIdRef.current)) return;
         const isSamePeer = activeChatTargetRef.current === peer.id;
         shouldAutoScrollRef.current = true;
         activeChatTargetRef.current = peer.id;
@@ -554,7 +564,7 @@ export function App() {
           setNotice('Restoring your live chat…');
           if (activeChatTargetRef.current === outgoing.targetUserId && socket.readyState === WebSocket.OPEN) {
             requestedTargetRef.current = outgoing.targetUserId;
-            socket.send(JSON.stringify({ type: 'start_chat', target_user_id: outgoing.targetUserId }));
+            requestDirectChat(socket, outgoing.targetUserId);
           }
         } else {
           outgoingTextRef.current.delete(data.client_id);
@@ -603,7 +613,7 @@ export function App() {
           const targetUserId = activeChatTargetRef.current;
           if (targetUserId !== undefined && socket.readyState === WebSocket.OPEN) {
             requestedTargetRef.current = targetUserId;
-            socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
+            requestDirectChat(socket, targetUserId);
           } else {
             requestedTargetRef.current = undefined;
           }
@@ -640,10 +650,11 @@ export function App() {
     pendingTargetRef.current = targetUserId;
     activeChatTargetRef.current = targetUserId;
     requestedTargetRef.current = targetUserId;
+    chatRequestIdRef.current = '';
     const socket = socketRef.current;
     if (socket?.readyState === WebSocket.OPEN) {
       pendingTargetRef.current = undefined;
-      socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId }));
+      requestDirectChat(socket, targetUserId);
     } else if (socket?.readyState === WebSocket.CONNECTING) {
     } else {
       setChatStatus('connecting');

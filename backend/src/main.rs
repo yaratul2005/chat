@@ -143,6 +143,8 @@ struct ClientEntry {
 enum ClientEvent {
     StartChat {
         target_user_id: UserId,
+        #[serde(default)]
+        request_id: Option<String>,
     },
     Message { target_user_id: UserId, text: String, client_id: String },
     MessageReceived { message_id: u64, sender_id: UserId },
@@ -157,6 +159,8 @@ enum ServerEvent {
     ChatStarted {
         session_id: String,
         peer: Profile,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Message { from: &'static str, sender_id: UserId, message_id: u64, text: String, ts: u64 },
     MessageSent { client_id: String, message_id: u64, ts: u64 },
@@ -227,6 +231,8 @@ struct StoredChatMessage {
     sender_id: u64,
     text: String,
     created_at_ms: u64,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -416,24 +422,33 @@ impl AppState {
         }
     }
 
-    async fn store_chat_message(&self, sender: &Profile, recipient: &Profile, message_id: u64, text: &str) -> Result<(), String> {
+    async fn store_chat_message(&self, sender: &Profile, recipient: &Profile, message_id: u64, client_id: &str, text: &str) -> Result<u64, String> {
         let lo = sender.id.min(recipient.id);
         let hi = sender.id.max(recipient.id);
         let conversation_id = format!("{lo}:{hi}");
         let lock = self.chat_history_lock(&conversation_id).await;
         let _conversation_guard = lock.lock().await;
         expire_stale_chat_file(&self.chat_history_dir, &conversation_id).await?;
-        let message = StoredChatMessage { id: message_id, sender_id: sender.id, text: text.to_string(), created_at_ms: unix_now_millis().max(0) as u64 };
-        append_chat_message(&self.chat_history_dir, &conversation_id, &message).await?;
+        let existing = read_chat_history_file(&chat_file_path(&self.chat_history_dir, &conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?).await?
+            .into_iter().find(|message| message.sender_id == sender.id && message.client_id.as_deref() == Some(client_id));
+        let is_new = existing.is_none();
+        let message = existing.unwrap_or_else(|| StoredChatMessage {
+            id: message_id,
+            sender_id: sender.id,
+            text: text.to_string(),
+            created_at_ms: unix_now_millis().max(0) as u64,
+            client_id: Some(client_id.to_string()),
+        });
+        if is_new { append_chat_message(&self.chat_history_dir, &conversation_id, &message).await?; }
         let Some(mongo) = self.mongo.as_ref() else {
-            remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await;
+            if is_new { remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await; }
             return Err("MongoDB metadata storage is unavailable".to_string());
         };
         if let Err(error) = mongo.store_chat_metadata(sender, recipient).await {
-            remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await;
+            if is_new { remove_chat_message(&self.chat_history_dir, &conversation_id, message_id).await; }
             return Err(error);
         }
-        Ok(())
+        Ok(message.id)
     }
 
     async fn chat_history_lock(&self, conversation_id: &str) -> Arc<Mutex<()>> {
@@ -647,6 +662,7 @@ impl MongoStore {
                     sender_id: message.get_i64("sender_id").ok()? as u64,
                     text: message.get_str("text").ok()?.to_string(),
                     created_at_ms: message.get_datetime("created_at").ok()?.timestamp_millis().max(0) as u64,
+                    client_id: None,
                 })
             }).collect::<Vec<_>>();
             if stored.len() > 200 { let excess = stored.len() - 200; stored.drain(..excess); }
@@ -2465,9 +2481,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: UserId, sess
 
 async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &AppState) {
     match event {
-        ClientEvent::StartChat { target_user_id } => {
+        ClientEvent::StartChat { target_user_id, request_id } => {
             if !allow_client_event(client_id, "start_chat", 30, Duration::from_secs(60), state).await { return; }
-            start_direct_chat(client_id, target_user_id, state).await;
+            start_direct_chat(client_id, target_user_id, request_id, state).await;
         }
         ClientEvent::Message { target_user_id, text, client_id: message_client_id } => {
             let trimmed = text.trim();
@@ -2478,14 +2494,10 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             }
             let prepared = {
                 let mut guard = state.inner.lock().await;
-                let Some((sender_id, sender_session_hash, active_peer)) = guard.clients.get(&client_id)
-                    .map(|client| (client.user_id, client.session_hash.clone(), client.active_peer)) else { return };
+                let Some((sender_id, sender_session_hash)) = guard.clients.get(&client_id)
+                    .map(|client| (client.user_id, client.session_hash.clone())) else { return };
                 if !guard.sessions.get(&sender_session_hash).is_some_and(|session| session.expires_at > Instant::now()) {
                     send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "session_ended".to_string() });
-                    return;
-                }
-                if active_peer != Some(target_user_id) {
-                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id.clone(), code: "chat_not_connected".to_string() });
                     return;
                 }
                 if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) {
@@ -2513,17 +2525,21 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                     return;
                 }
             };
-            if state.store_chat_message(&prepared.1, &prepared.2, message_id, trimmed).await.is_err() {
-                let mut guard = state.inner.lock().await;
-                send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id, code: "storage_unavailable".to_string() });
-                return;
-            }
+            let message_id = match state.store_chat_message(&prepared.1, &prepared.2, message_id, &message_client_id, trimmed).await {
+                Ok(stored_id) => stored_id,
+                Err(_) => {
+                    let mut guard = state.inner.lock().await;
+                    send_event(&mut guard, client_id, ServerEvent::MessageRejected { client_id: message_client_id, code: "storage_unavailable".to_string() });
+                    return;
+                }
+            };
             let mut guard = state.inner.lock().await;
             let sent_at = unix_now();
             send_event(&mut guard, client_id, ServerEvent::MessageSent { client_id: message_client_id, message_id, ts: sent_at });
             if !guard.blocks.contains(&(prepared.1.id, prepared.0)) && !guard.blocks.contains(&(prepared.0, prepared.1.id)) {
-                if let Some(recipient_client_id) = guard.clients.iter().find_map(|(recipient_client_id, client)|
-                    (client.user_id == prepared.0).then_some(*recipient_client_id)) {
+                let recipient_client_ids = guard.clients.iter().filter_map(|(recipient_client_id, client)|
+                    (client.user_id == prepared.0).then_some(*recipient_client_id)).collect::<Vec<_>>();
+                for recipient_client_id in recipient_client_ids {
                     send_event(&mut guard, recipient_client_id, ServerEvent::Message { from: "peer", sender_id: prepared.1.id, message_id, text: trimmed.to_string(), ts: sent_at });
                 }
             }
@@ -2533,8 +2549,9 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
             let mut guard = state.inner.lock().await;
             let Some((recipient_id, active_peer)) = guard.clients.get(&client_id).map(|client| (client.user_id, client.active_peer)) else { return };
             if active_peer != Some(sender_id) { return; }
-            if let Some(sender_client_id) = guard.clients.iter().find_map(|(candidate_id, client)|
-                (client.user_id == sender_id).then_some(*candidate_id)) {
+            let sender_client_ids = guard.clients.iter().filter_map(|(candidate_id, client)|
+                (client.user_id == sender_id).then_some(*candidate_id)).collect::<Vec<_>>();
+            for sender_client_id in sender_client_ids {
                 send_event(&mut guard, sender_client_id, ServerEvent::MessageDelivered { message_id, recipient_id });
             }
         }
@@ -2620,7 +2637,7 @@ fn broadcast_presence(state: &mut ChatState) {
     for (recipient_id, event) in events { send_event(state, recipient_id, event); }
 }
 
-async fn start_direct_chat(client_id: ClientId, target_user_id: UserId, state: &AppState) {
+async fn start_direct_chat(client_id: ClientId, target_user_id: UserId, request_id: Option<String>, state: &AppState) {
     let mut guard = state.inner.lock().await;
     let Some(client_user_id) = guard.clients.get(&client_id).map(|client| client.user_id) else { return };
     if target_user_id == client_user_id || guard.blocks.contains(&(client_user_id, target_user_id)) || guard.blocks.contains(&(target_user_id, client_user_id)) {
@@ -2642,7 +2659,7 @@ async fn start_direct_chat(client_id: ClientId, target_user_id: UserId, state: &
         client.active_peer = Some(target_user_id);
     }
     let session_id = format!("sc-{}-{}", client_user_id.min(target_user_id), client_user_id.max(target_user_id));
-    send_event(&mut guard, client_id, ServerEvent::ChatStarted { session_id, peer: peer_profile });
+    send_event(&mut guard, client_id, ServerEvent::ChatStarted { session_id, peer: peer_profile, request_id });
 }
 
 async fn cleanup_client(client_id: ClientId, state: &AppState) {
@@ -2866,7 +2883,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_rate_limit, immutable_username, request_country, request_ip_hash, validate_username, AppState, ChatState};
+    use super::{consume_rate_limit, immutable_username, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEvent};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -2915,5 +2932,20 @@ mod tests {
         let untrusted = AppState::new("https://strangerchat.help".to_string(), HashSet::new(), PathBuf::new(), PathBuf::new(), false, HashMap::new(), None);
         assert_eq!(request_country(&headers, &trusted), "BD");
         assert_eq!(request_country(&headers, &untrusted), "ZZ");
+    }
+
+    #[test]
+    fn websocket_chat_requests_accept_correlated_and_legacy_start_events() {
+        let legacy: ClientEvent = serde_json::from_str(r#"{"type":"start_chat","target_user_id":42}"#).unwrap();
+        assert!(matches!(legacy, ClientEvent::StartChat { target_user_id: 42, request_id: None }));
+
+        let current: ClientEvent = serde_json::from_str(r#"{"type":"start_chat","target_user_id":42,"request_id":"request-1"}"#).unwrap();
+        assert!(matches!(current, ClientEvent::StartChat { target_user_id: 42, request_id: Some(id) } if id == "request-1"));
+    }
+
+    #[test]
+    fn websocket_messages_carry_their_recipient_without_a_peer_pair() {
+        let message: ClientEvent = serde_json::from_str(r#"{"type":"message","target_user_id":77,"text":"hello","client_id":"message-1"}"#).unwrap();
+        assert!(matches!(message, ClientEvent::Message { target_user_id: 77, text, client_id } if text == "hello" && client_id == "message-1"));
     }
 }
