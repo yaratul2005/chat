@@ -211,6 +211,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .typing-indicator em { color: var(--muted); font-size: 9px; font-style: normal; }
 .conversation-empty { align-self: center; display: flex; flex-direction: column; align-items: center; margin: auto 0; padding: 24px; text-align: center; }
 .composer-wrap { width: min(100%, 820px); margin: 0 auto; padding: 0 32px max(16px, env(safe-area-inset-bottom)); }
+.chat-reconnect-button { margin: 0 0 10px 2px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--text); background: var(--surface-raised); font-size: 11px; cursor: pointer; transition: border-color 180ms ease, background 180ms ease; }
+.chat-reconnect-button:hover { border-color: var(--accent); background: var(--surface); }
 .composer-suggestions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; max-height: 48px; overflow: hidden; margin: 0 0 10px 2px; color: var(--muted); font-size: 9px; transition: opacity 240ms ease, max-height 300ms ease, margin 300ms ease, transform 240ms ease; }
 .conversation.has-user-message .composer-suggestions { max-height: 0; margin: 0; opacity: 0; transform: translateY(-5px); pointer-events: none; }
 .composer-suggestions button { min-height: 27px; padding: 0 9px; border: 1px solid var(--line); border-radius: var(--radius-full); color: var(--muted); background: var(--surface-raised); font-size: 9px; cursor: pointer; }

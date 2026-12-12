@@ -144,7 +144,11 @@ enum ClientEvent {
     StartChat {
         target_user_id: UserId,
     },
-    Message { text: String },
+    Message {
+        text: String,
+        #[serde(default)]
+        client_id: String,
+    },
     Typing { is_typing: bool },
     Ping,
 }
@@ -157,7 +161,8 @@ enum ServerEvent {
         session_id: String,
         peer: Profile,
     },
-    Message { from: &'static str, text: String, ts: u64 },
+    Message { from: &'static str, message_id: u64, text: String, ts: u64 },
+    MessageSent { client_id: String, message_id: u64, ts: u64 },
     Typing { is_typing: bool },
     PeerLeft,
     SessionEnded,
@@ -2462,21 +2467,39 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
     match event {
         ClientEvent::StartChat { target_user_id } => {
             if !allow_client_event(client_id, "start_chat", 5, Duration::from_secs(60), state).await { return; }
-            unpair_client(client_id, state, true).await;
             start_direct_chat(client_id, target_user_id, state).await;
         }
-        ClientEvent::Message { text } => {
+        ClientEvent::Message { text, client_id: message_client_id } => {
             let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 2000 { return; }
+            if trimmed.is_empty() || trimmed.chars().count() > 2000 {
+                let mut guard = state.inner.lock().await;
+                send_event(&mut guard, client_id, ServerEvent::Error { code: "invalid_message".to_string() });
+                return;
+            }
             let prepared = {
                 let mut guard = state.inner.lock().await;
                 let Some((sender_id, sender_session_hash)) = guard.clients.get(&client_id)
                     .map(|client| (client.user_id, client.session_hash.clone())) else { return };
-                if !guard.sessions.get(&sender_session_hash).is_some_and(|session| session.expires_at > Instant::now()) { return; }
-                if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) { return; }
-                let Some(peer_id) = guard.pairs.get(&client_id).copied() else { return };
-                let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else { return };
-                if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) { return; }
+                if !guard.sessions.get(&sender_session_hash).is_some_and(|session| session.expires_at > Instant::now()) {
+                    send_event(&mut guard, client_id, ServerEvent::Error { code: "session_ended".to_string() });
+                    return;
+                }
+                if !consume_rate_limit(&mut guard, &format!("message:{sender_id}"), 30, Duration::from_secs(10)) {
+                    send_event(&mut guard, client_id, ServerEvent::Error { code: "rate_limited".to_string() });
+                    return;
+                }
+                let Some(peer_id) = guard.pairs.get(&client_id).copied() else {
+                    send_event(&mut guard, client_id, ServerEvent::Error { code: "chat_not_connected".to_string() });
+                    return;
+                };
+                let Some(peer_user_id) = guard.clients.get(&peer_id).map(|peer| peer.user_id) else {
+                    send_event(&mut guard, client_id, ServerEvent::Error { code: "chat_not_connected".to_string() });
+                    return;
+                };
+                if guard.blocks.contains(&(sender_id, peer_user_id)) || guard.blocks.contains(&(peer_user_id, sender_id)) {
+                    send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
+                    return;
+                }
                 let Some(sender) = profile_for_user(&guard, sender_id) else { return };
                 let Some(recipient) = profile_for_user(&guard, peer_user_id) else { return };
                 (peer_id, sender, recipient)
@@ -2491,8 +2514,10 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                 return;
             }
             let mut guard = state.inner.lock().await;
+            let sent_at = unix_now();
+            send_event(&mut guard, client_id, ServerEvent::MessageSent { client_id: message_client_id, message_id, ts: sent_at });
             if guard.pairs.get(&client_id) == Some(&prepared.0) {
-                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "peer", text: trimmed.to_string(), ts: unix_now() });
+                send_event(&mut guard, prepared.0, ServerEvent::Message { from: "peer", message_id, text: trimmed.to_string(), ts: sent_at });
             }
         }
         ClientEvent::Typing { is_typing } => {
@@ -2566,6 +2591,26 @@ async fn start_direct_chat(client_id: ClientId, target_user_id: UserId, state: &
         send_event(&mut guard, client_id, ServerEvent::Error { code: "user_unavailable".to_string() });
         return;
     }
+
+    // Starting the same chat more than once is expected during reconnects and
+    // simultaneous taps. Preserve the pair and re-send the handshake to both.
+    if let Some(peer_id) = guard.pairs.get(&client_id).copied() {
+        if guard.clients.get(&peer_id).is_some_and(|peer| peer.user_id == target_user_id)
+            && guard.pairs.get(&peer_id) == Some(&client_id)
+        {
+            let Some(peer_profile) = profile_for_user(&guard, target_user_id) else { return };
+            let Some(client_profile) = profile_for_user(&guard, client_user_id) else { return };
+            let session_id = format!("sc-{}-{}", client_id.min(peer_id), client_id.max(peer_id));
+            send_event(&mut guard, client_id, ServerEvent::ChatStarted { session_id: session_id.clone(), peer: peer_profile });
+            send_event(&mut guard, peer_id, ServerEvent::ChatStarted { session_id, peer: client_profile });
+            return;
+        }
+        // Switching to another person ends the previous pair atomically.
+        guard.pairs.remove(&client_id);
+        guard.pairs.remove(&peer_id);
+        send_event(&mut guard, peer_id, ServerEvent::PeerLeft);
+    }
+
     let target_client_id = guard.clients.iter().find_map(|(candidate_id, candidate)| {
         (candidate.user_id == target_user_id && *candidate_id != client_id && !guard.pairs.contains_key(candidate_id)).then_some(*candidate_id)
     });
