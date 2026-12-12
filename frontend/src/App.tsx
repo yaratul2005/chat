@@ -48,11 +48,10 @@ type ChatEvent =
   | { type: 'chat_started'; session_id: string; peer: ServerProfile }
   | { type: 'message'; from: 'peer'; sender_id: number; message_id: number; text: string; ts: number }
   | { type: 'message_sent'; client_id: string; message_id: number; ts: number }
-  | { type: 'message_delivered'; message_id: number }
+  | { type: 'message_delivered'; message_id: number; recipient_id: number }
   | { type: 'message_rejected'; client_id: string; code: string }
-  | { type: 'typing'; is_typing: boolean }
+  | { type: 'typing'; from_user_id: number; is_typing: boolean }
   | { type: 'peer_left' }
-  | { type: 'peer_disconnected' }
   | { type: 'session_ended' }
   | { type: 'error'; code: string }
   | { type: 'pong' };
@@ -92,10 +91,10 @@ function Avatar({ person, small = false }: { person: Pick<Person, 'id' | 'name' 
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
   const latest = person.messages.at(-1);
   const countryFlag = countryFlagEmoji(person.countryCode);
-  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active} disabled={person.busy && !showPreview}>
+  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active}>
     <Avatar person={person} />
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online && !person.busy ? 'presence-label is-online' : 'presence-label'}>{person.busy ? 'In a chat' : person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label={`${person.unread} unread messages`}>{person.unread}</span>}
     {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
@@ -256,6 +255,10 @@ export function App() {
   }, [sessionUser?.id, filterInbox]);
 
   useEffect(() => {
+    if (sessionUser) void refreshInbox();
+  }, [sessionUser?.id]);
+
+  useEffect(() => {
     if (!filterInbox) setOnlineUserCount(onlinePeople.length);
   }, [onlinePeople, filterInbox]);
 
@@ -355,38 +358,24 @@ export function App() {
     avatarVersion: 0, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
   const activePerson: Person = directChatOpen
-    ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: chatStatus === 'connected' }
+    ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: (chatPeer ?? selectedPerson).online }
     : selectedPerson;
+  const conversationStatusLabel = !directChatOpen
+    ? 'Select a user from the directory'
+    : chatStatus === 'connected'
+      ? activePerson.online ? 'Online' : 'Offline · messages will be saved'
+      : chatStatus === 'connecting' ? 'Connecting…' : 'Choose a person';
   const unreadTotal = inboxCount;
   const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
     return filterInbox || filter === 'All' || person.gender === filter;
   }), [directoryPeople, filter, filterInbox]);
 
   function openConversation(person: Person) {
-    if (person.busy && !filterInbox) { setNotice('That person is already in a chat.'); return; }
-    if (!person.online && !filterInbox) { setNotice(`${person.name} is offline right now.`); return; }
     setActiveId(person.id);
     if (filterInbox && chatPeer?.id === person.id && chatStatus === 'connected' && socketRef.current?.readyState === WebSocket.OPEN) {
       setDirectChatOpen(true);
       setChatStatus('connected');
       setMobileChatOpen(true);
-      return;
-    }
-    if (filterInbox) {
-      if (person.online) {
-        startDirectChat(person.id);
-        return;
-      }
-      activeChatTargetRef.current = undefined;
-      pendingTargetRef.current = undefined;
-      requestedTargetRef.current = undefined;
-      setDirectChatOpen(true);
-      setMobileChatOpen(true);
-      setChatPeer(person);
-      setHasSentMessage(false);
-      setChatStatus('disconnected');
-      setChatMessages([]);
-      void loadChatHistory(person.id);
       return;
     }
     startDirectChat(person.id);
@@ -397,6 +386,7 @@ export function App() {
       const response = await fetch(`/api/v1/chats/${peerId}/messages`, { credentials: 'same-origin' });
       if (!response.ok) return;
       const payload = await readApiJson<{ messages?: Array<{ id: number; text: string; from: 'me' | 'them'; ts: number }> }>(response);
+      if (activeChatTargetRef.current !== peerId) return;
       const history = (payload.messages ?? []).map((message) => ({ id: message.id, text: message.text, from: message.from, time: formatTimestamp(message.ts) } satisfies Message));
       setChatMessages((current) => {
         const liveIds = new Set(current.map((message) => message.id));
@@ -404,6 +394,15 @@ export function App() {
         const transientMessages = current.filter((message) => !message.uncertain && !confirmedIds.has(message.id));
         return [...history, ...transientMessages.filter((message) => !liveIds.has(message.id))];
       });
+      const socket = socketRef.current;
+      if (activeChatTargetRef.current === peerId && socket?.readyState === WebSocket.OPEN) {
+        window.requestAnimationFrame(() => {
+          if (socketRef.current !== socket || socket.readyState !== WebSocket.OPEN || activeChatTargetRef.current !== peerId) return;
+          for (const message of payload.messages ?? []) {
+            if (message.from === 'them') socket.send(JSON.stringify({ type: 'message_received', message_id: message.id, sender_id: peerId }));
+          }
+        });
+      }
     } catch {
       // History is optional; keep the live chat usable if it is unavailable.
     }
@@ -432,12 +431,12 @@ export function App() {
     if (directChatOpen) {
       const socket = socketRef.current;
       if (chatStatus !== 'connected' || socket?.readyState !== WebSocket.OPEN) return;
-      const clientId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const targetUserId = activeChatTargetRef.current;
       if (targetUserId === undefined) return;
+      const clientId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       outgoingTextRef.current.set(clientId, { text, targetUserId });
-      socket.send(JSON.stringify({ type: 'typing', is_typing: false }));
-      socket.send(JSON.stringify({ type: 'message', text, client_id: clientId }));
+      socket.send(JSON.stringify({ type: 'typing', target_user_id: targetUserId, is_typing: false }));
+      socket.send(JSON.stringify({ type: 'message', target_user_id: targetUserId, text, client_id: clientId }));
       setChatMessages((current) => [...current, { id: Date.now() + Math.random(), clientId, sending: true, text, from: 'me', time: formatTimestamp() }]);
       setHasSentMessage(true);
       setDraft('');
@@ -472,6 +471,13 @@ export function App() {
             ? { ...person, online: true, busy: live.busy, waiting: live.waiting, lastSeen: 'Online' }
             : person.online ? { ...person, online: false, busy: false, waiting: false, lastSeen: 'Offline' } : person;
         }));
+        const activePeerId = activeChatTargetRef.current;
+        if (activePeerId !== undefined) {
+          const liveActivePeer = presentById.get(activePeerId);
+          setChatPeer((current) => current?.id === activePeerId
+            ? { ...current, online: Boolean(liveActivePeer), busy: false, lastSeen: liveActivePeer ? 'Online' : 'Offline' }
+            : current);
+        }
         setDirectoryError('');
         const desiredPeerId = activeChatTargetRef.current;
         const liveSocket = socketRef.current;
@@ -504,7 +510,7 @@ export function App() {
           if (pending.targetUserId !== peer.id || socket.readyState !== WebSocket.OPEN) continue;
           retryMessagesRef.current.delete(clientId);
           outgoingTextRef.current.set(clientId, pending);
-          socket.send(JSON.stringify({ type: 'message', text: pending.text, client_id: clientId }));
+          socket.send(JSON.stringify({ type: 'message', target_user_id: pending.targetUserId, text: pending.text, client_id: clientId }));
           setChatMessages((current) => current.map((message) => message.clientId === clientId
             ? { ...message, sending: true, failed: false, uncertain: false, retryOnReconnect: false }
             : message));
@@ -514,14 +520,16 @@ export function App() {
         setStrangerTyping(false);
         setInboxHasNewMessage(true);
         void refreshInbox();
-        setChatMessages((current) => current.some((message) => message.id === data.message_id)
-          ? current
-          : [...current, { id: data.message_id, text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
-        window.requestAnimationFrame(() => {
-          if (socketRef.current === socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'message_received', message_id: data.message_id, sender_id: data.sender_id }));
-          }
-        });
+        if (activeChatTargetRef.current === data.sender_id) {
+          setChatMessages((current) => current.some((message) => message.id === data.message_id)
+            ? current
+            : [...current, { id: data.message_id, text: data.text, from: 'them', time: formatTimestamp(data.ts) }]);
+          window.requestAnimationFrame(() => {
+            if (socketRef.current === socket && socket.readyState === WebSocket.OPEN && activeChatTargetRef.current === data.sender_id) {
+              socket.send(JSON.stringify({ type: 'message_received', message_id: data.message_id, sender_id: data.sender_id }));
+            }
+          });
+        }
       } else if (data.type === 'message_sent') {
         outgoingTextRef.current.delete(data.client_id);
         retryMessagesRef.current.delete(data.client_id);
@@ -530,9 +538,11 @@ export function App() {
           ? { ...message, id: data.message_id, time: formatTimestamp(data.ts), sending: false }
           : message));
       } else if (data.type === 'message_delivered') {
-        setChatMessages((current) => current.map((message) => message.id === data.message_id
-          ? { ...message, delivered: true }
-          : message));
+        if (activeChatTargetRef.current === data.recipient_id) {
+          setChatMessages((current) => current.map((message) => message.id === data.message_id
+            ? { ...message, delivered: true }
+            : message));
+        }
       } else if (data.type === 'message_rejected') {
         const outgoing = outgoingTextRef.current.get(data.client_id);
         if (data.code === 'chat_not_connected' && outgoing && activeChatTargetRef.current === outgoing.targetUserId) {
@@ -559,17 +569,13 @@ export function App() {
               : 'Your message could not be sent. Please try again.');
         }
       } else if (data.type === 'typing') {
-        setStrangerTyping(data.is_typing);
+        if (activeChatTargetRef.current === data.from_user_id) setStrangerTyping(data.is_typing);
       } else if (data.type === 'peer_left') {
         activeChatTargetRef.current = undefined;
         pendingTargetRef.current = undefined;
         requestedTargetRef.current = undefined;
         setChatStatus('disconnected');
         setChatPeer(null);
-        setStrangerTyping(false);
-      } else if (data.type === 'peer_disconnected') {
-        requestedTargetRef.current = undefined;
-        setChatStatus('connecting');
         setStrangerTyping(false);
       } else if (data.type === 'session_ended') {
         socket.close();
@@ -648,10 +654,12 @@ export function App() {
     setDraft(value);
     const socket = socketRef.current;
     if (!directChatOpen || chatStatus !== 'connected' || socket?.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify({ type: 'typing', is_typing: value.length > 0 }));
+    const targetUserId = activeChatTargetRef.current;
+    if (targetUserId === undefined) return;
+    socket.send(JSON.stringify({ type: 'typing', target_user_id: targetUserId, is_typing: value.length > 0 }));
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     typingTimerRef.current = window.setTimeout(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'typing', is_typing: false }));
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'typing', target_user_id: targetUserId, is_typing: false }));
     }, 1500);
   }
 
@@ -781,7 +789,7 @@ export function App() {
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
-          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{directChatOpen ? chatStatus === 'connected' ? 'Connected' : chatStatus === 'connecting' ? 'Connecting' : 'Disconnected' : 'Select a user from the directory'}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{countryFlagEmoji(activePerson.countryCode) ?? (activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode)}</span></>}</span></div>
+          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{conversationStatusLabel}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{countryFlagEmoji(activePerson.countryCode) ?? (activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode)}</span></>}</span></div>
           <div className="conversation-actions">{directChatOpen && chatStatus === 'connected' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}{directChatOpen && <button className="safety-action" disabled={chatStatus !== 'connected'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
