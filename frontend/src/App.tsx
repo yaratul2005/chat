@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import emojiFlags from 'emoji-flags';
 import { House, LifeBuoy, Menu, MessageCircle, Settings2, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
+
+const EmojiPicker = lazy(() => import('emoji-picker-react'));
 
 type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them'; time: string; read?: boolean; clientId?: string; sending?: boolean; failed?: boolean; uncertain?: boolean; delivered?: boolean; retryOnReconnect?: boolean };
@@ -34,14 +36,10 @@ function toPerson(profile: ServerProfile): Person {
   };
 }
 
-function countryFlagEmoji(countryCode: string) {
-  const normalizedCode = countryCode.toUpperCase();
-  if (normalizedCode === 'ZZ' || normalizedCode === 'XX' || normalizedCode === 'UN') return undefined;
-  const country = emojiFlags.countryCode(normalizedCode);
-  if (country?.emoji) return country.emoji;
-  if (!/^[A-Z]{2}$/.test(normalizedCode)) return undefined;
-  const base = 0x1f1e6;
-  return String.fromCodePoint(base + normalizedCode.charCodeAt(0) - 65, base + normalizedCode.charCodeAt(1) - 65);
+function countryFlagUrl(countryCode: string) {
+  const normalizedCode = countryCode.toLowerCase();
+  if (!/^[a-z]{2}$/.test(normalizedCode) || ['zz', 'xx', 'un'].includes(normalizedCode)) return undefined;
+  return `/country-flags/${normalizedCode}.svg`;
 }
 
 type ChatEvent =
@@ -90,13 +88,52 @@ function Avatar({ person, small = false }: { person: Pick<Person, 'id' | 'name' 
   return <span className={`avatar avatar-${person.color}${small ? ' avatar-small' : ''}`} aria-hidden="true">{person.avatarVersion > 0 ? <img src={`/api/v1/users/${person.id}/avatar?v=${person.avatarVersion}`} alt="" /> : person.name.slice(0, 1)}{!small && <i className={person.online ? 'presence online' : 'presence'} />}</span>;
 }
 
+function EmojiPickerControl({ dark, disabled, onSelect }: { dark: boolean; disabled: boolean; onSelect: (emoji: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const controlRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const pickerId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !controlRef.current?.contains(event.target)) setOpen(false);
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
+
+  return <div className="emoji-picker-control" ref={controlRef}>
+    <button ref={triggerRef} type="button" className="composer-tool emoji-tool" onClick={() => setOpen((current) => !current)} aria-label="Choose emoji" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? pickerId : undefined} disabled={disabled}><Icon name="smile" /></button>
+    {open && <div className="emoji-picker-popover" id={pickerId} role="dialog" aria-label="Choose an emoji">
+      <Suspense fallback={<div className="emoji-picker-loading" role="status">Loading emoji…</div>}>
+        <EmojiPicker colorScheme={dark ? 'dark' : 'light'} emojiStyle="native" lazyLoadEmojis autoFocusSearch={false} previewConfig={{ showPreview: false }} width="100%" height={380} onEmojiClick={({ emoji }) => { onSelect(emoji); setOpen(false); triggerRef.current?.focus(); }} />
+      </Suspense>
+    </div>}
+  </div>;
+}
+
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
   const latest = person.messages.at(-1);
-  const countryFlag = countryFlagEmoji(person.countryCode);
+  const countryFlag = countryFlagUrl(person.countryCode);
   return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active}>
     <Avatar person={person} />
     <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <span className="country-flag" aria-hidden="true">{countryFlag}</span>}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <img className="country-flag" src={countryFlag} alt="" aria-hidden="true" loading="lazy" decoding="async" />}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label="Unread conversation">•</span>}
     {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
@@ -384,6 +421,7 @@ export function App() {
   const activePerson: Person = directChatOpen
     ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: (chatPeer ?? selectedPerson).online }
     : selectedPerson;
+  const activeCountryFlag = countryFlagUrl(activePerson.countryCode);
   const conversationStatusLabel = !directChatOpen
     ? 'Select a user from the directory'
     : chatStatus === 'connected'
@@ -715,6 +753,11 @@ export function App() {
     }, 1500);
   }
 
+  function appendEmoji(emoji: string) {
+    const addition = `${draft ? ' ' : ''}${emoji}`;
+    if (draft.length + addition.length <= 2000) updateDraft(`${draft}${addition}`);
+  }
+
   async function beginGoogleSignup() {
     setProfileError('');
     setGoogleSignupBusy(true);
@@ -841,7 +884,7 @@ export function App() {
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
           <Avatar person={activePerson} small />
-          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{conversationStatusLabel}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{countryFlagEmoji(activePerson.countryCode) ?? (activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode)}</span></>}</span></div>
+          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{conversationStatusLabel}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{activeCountryFlag && <img className="country-flag" src={activeCountryFlag} alt="" aria-hidden="true" />}{activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode}</span></>}</span></div>
           <div className="conversation-actions">{directChatOpen && chatStatus === 'connected' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}{directChatOpen && <button className="safety-action" disabled={chatStatus !== 'connected'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
@@ -859,7 +902,7 @@ export function App() {
         </div>
         <div className="composer-wrap">
           <div className="composer-suggestions" aria-hidden={hasSentMessage} inert={hasSentMessage}><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
-          <form className="composer" onSubmit={sendMessage}><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={!directChatOpen ? 'Write a message…' : chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={!directChatOpen || chatStatus !== 'connected'}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
+          <form className="composer" onSubmit={sendMessage}><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={!directChatOpen ? 'Write a message…' : chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><EmojiPickerControl dark={dark} disabled={!directChatOpen || chatStatus !== 'connected'} onSelect={appendEmoji} /><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
           <p className="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
         </div>
       </section>
@@ -883,7 +926,7 @@ export function App() {
         <form className="composer mobile-dock-composer" onSubmit={sendMessage}>
           <button type="button" className="composer-tool mobile-dock-toggle" onClick={() => setMobileDockMode('navigation')} aria-label="Show navigation"><Menu size={19} aria-hidden="true" /></button>
           <textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={chatStatus !== 'connected'} />
-          <button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={chatStatus !== 'connected'}><Icon name="smile" /></button>
+          <EmojiPickerControl dark={dark} disabled={chatStatus !== 'connected'} onSelect={appendEmoji} />
           <button type="submit" className="send-button" disabled={!draft.trim() || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button>
         </form>
       </div>}

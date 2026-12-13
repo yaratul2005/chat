@@ -3,6 +3,8 @@ node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/public/country-flags/
+frontend/public/licenses/
 
 # Rust target & debug artifacts
 target/
