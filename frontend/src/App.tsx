@@ -175,6 +175,7 @@ export function App() {
   const restoredConversationSessionRef = useRef<number | null>(null);
   const requestedTargetRef = useRef<number | undefined>(undefined);
   const chatRequestIdRef = useRef('');
+  const chatRequestTimeoutRef = useRef<number | null>(null);
   const outgoingTextRef = useRef(new Map<string, { text: string; targetUserId: number }>());
   const retryMessagesRef = useRef(new Map<string, { text: string; targetUserId: number }>());
   const directoryHasLoadedRef = useRef(false);
@@ -217,12 +218,28 @@ export function App() {
   const [reportError, setReportError] = useState('');
   const [reportSaving, setReportSaving] = useState(false);
 
+  function clearChatRequestTimeout() {
+    if (chatRequestTimeoutRef.current !== null) {
+      window.clearTimeout(chatRequestTimeoutRef.current);
+      chatRequestTimeoutRef.current = null;
+    }
+  }
+
   function requestDirectChat(socket: WebSocket, targetUserId: number) {
+    clearChatRequestTimeout();
     const requestId = typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     chatRequestIdRef.current = requestId;
+    setChatStatus('connecting');
     socket.send(JSON.stringify({ type: 'start_chat', target_user_id: targetUserId, request_id: requestId }));
+    chatRequestTimeoutRef.current = window.setTimeout(() => {
+      if (chatRequestIdRef.current !== requestId || activeChatTargetRef.current !== targetUserId || socketRef.current !== socket) return;
+      chatRequestTimeoutRef.current = null;
+      setChatStatus('disconnected');
+      setNotice('The chat server did not confirm the conversation. Reconnecting…');
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+    }, 10000);
   }
 
   useEffect(() => {
@@ -276,6 +293,7 @@ export function App() {
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
         window.clearInterval(heartbeatTimer);
+        clearChatRequestTimeout();
         if (disposed) return;
         requestedTargetRef.current = undefined;
         if (chatStatusRef.current !== 'idle') {
@@ -298,6 +316,7 @@ export function App() {
         socketRef.current = null;
         socket.close();
       }
+      clearChatRequestTimeout();
     };
   }, [sessionUser]);
 
@@ -448,7 +467,7 @@ export function App() {
     ? 'Select a user from the directory'
     : chatStatus === 'connected'
       ? activePerson.online ? 'Online' : 'Offline · messages will be saved'
-      : chatStatus === 'connecting' ? 'Connecting…' : 'Choose a person';
+      : chatStatus === 'connecting' ? 'Connecting…' : chatStatus === 'disconnected' ? 'Reconnecting…' : 'Choose a person';
   const unreadTotal = inboxCount;
   const mobileComposerMode = mobileChatOpen && directChatOpen && mobileDockMode === 'compose';
   const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
@@ -630,6 +649,7 @@ export function App() {
       } else if (data.type === 'chat_started') {
         const peer = toPerson(data.peer);
         if (activeChatTargetRef.current !== peer.id || (data.request_id && data.request_id !== chatRequestIdRef.current)) return;
+        clearChatRequestTimeout();
         const isSamePeer = activeChatTargetRef.current === peer.id;
         shouldAutoScrollRef.current = true;
         activeChatTargetRef.current = peer.id;
@@ -719,26 +739,29 @@ export function App() {
       } else if (data.type === 'typing') {
         if (activeChatTargetRef.current === data.from_user_id) setStrangerTyping(data.is_typing);
       } else if (data.type === 'peer_left') {
+        clearChatRequestTimeout();
         activeChatTargetRef.current = undefined;
         pendingTargetRef.current = undefined;
         requestedTargetRef.current = undefined;
         if (sessionUser) localStorage.removeItem(lastConversationKey(sessionUser.id));
-        setChatStatus('disconnected');
+        setChatStatus('idle');
         setChatPeer(null);
         setStrangerTyping(false);
       } else if (data.type === 'session_ended') {
+        clearChatRequestTimeout();
         socket.close();
         setSessionUser(null);
         setProfileOpen(true);
-        setChatStatus('disconnected');
+        setChatStatus('idle');
         setChatMessages([]);
       } else if (data.type === 'error') {
         if (data.code === 'user_unavailable') {
+          clearChatRequestTimeout();
           activeChatTargetRef.current = undefined;
           pendingTargetRef.current = undefined;
           requestedTargetRef.current = undefined;
           if (sessionUser) localStorage.removeItem(lastConversationKey(sessionUser.id));
-          setChatStatus('disconnected');
+          setChatStatus('idle');
           setNotice('That person is no longer available. Choose someone else from the users list.');
         } else if (data.code === 'storage_unavailable' || data.code === 'rate_limited') {
           setChatMessages((current) => current.map((message) => message.from === 'me' && message.sending
@@ -773,6 +796,7 @@ export function App() {
 
   function startDirectChat(targetUserId: number) {
     if (!sessionUser) { setProfileOpen(true); return; }
+    clearChatRequestTimeout();
     localStorage.setItem(lastConversationKey(sessionUser.id), String(targetUserId));
     if (activeChatTargetRef.current !== undefined && activeChatTargetRef.current !== targetUserId) {
       for (const [clientId, pending] of retryMessagesRef.current) {
@@ -880,7 +904,7 @@ export function App() {
     try {
       const response = await fetch('/api/v1/reports', {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: new FormData(event.currentTarget as HTMLFormElement).get('reason'), note: reportNote }),
+        body: JSON.stringify({ reason: new FormData(event.currentTarget as HTMLFormElement).get('reason'), note: reportNote, target_user_id: activePerson.id }),
       });
       const result = await readApiJson<{ error?: { message?: string } }>(response);
       if (!response.ok) throw new Error(result.error?.message ?? 'The report could not be saved.');
@@ -904,7 +928,7 @@ export function App() {
       requestedTargetRef.current = undefined;
       socketRef.current?.close();
       socketRef.current = null;
-      setChatStatus('disconnected');
+      setChatStatus('idle');
       setChatPeer(null);
       setDirectChatOpen(false);
       setMobileChatOpen(false);
@@ -966,7 +990,7 @@ export function App() {
         </div>
         <div className="composer-wrap">
           <div className="composer-suggestions" aria-hidden={hasSentMessage} inert={hasSentMessage}><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
-          <form className="composer" onSubmit={sendMessage}><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={!directChatOpen ? 'Write a message…' : chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><EmojiPickerControl dark={dark} disabled={!directChatOpen || chatStatus !== 'connected'} onSelect={appendEmoji} /><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
+          <form className="composer" onSubmit={sendMessage}><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={!directChatOpen ? 'Write a message…' : chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' || chatStatus === 'disconnected' ? 'Reconnecting to chat…' : 'Choose someone to chat'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><EmojiPickerControl dark={dark} disabled={!directChatOpen || chatStatus !== 'connected'} onSelect={appendEmoji} /><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
           <p className="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
         </div>
       </section>

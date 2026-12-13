@@ -256,6 +256,8 @@ struct StoredChatMessage {
 struct ReportRequest {
     reason: String,
     note: Option<String>,
+    #[serde(default)]
+    target_user_id: Option<UserId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2323,8 +2325,8 @@ async fn create_report(
         if !consume_rate_limit(&mut guard, &format!("report:{}", reporter.id), 5, Duration::from_secs(3600)) {
             return Err(ApiError::rate_limited());
         }
-        let target = guard.clients.values().find(|client| client.user_id == reporter.id).and_then(|client| client.active_peer);
-        let target_id = target.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_active_chat", "Reports are available during an active chat."))?;
+        let target_id = active_chat_target(&guard.clients, reporter.id, input.target_user_id)
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_active_chat", "Open the conversation you want to report."))?;
         let target_session = guard.sessions.values().find(|session| session.profile.id == target_id)
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "user_not_found", "That user is no longer available."))?;
         (target_id, target_session.profile.username.clone(), target_session.ip_hash.clone())
@@ -2434,9 +2436,6 @@ async fn ws_handler(
             session.expires_at = session.last_seen + Duration::from_secs(SESSION_TTL_SECONDS);
             let country = request_country(&headers, &state);
             if session.profile.country == "ZZ" && country != "ZZ" { session.profile.country = country; }
-        }
-        if guard.clients.values().any(|client| client.user_id == user_id) {
-            return (StatusCode::CONFLICT, Json(json!({ "error": { "code": "already_connected", "message": "This session already has an active chat connection." } }))).into_response();
         }
         user_id
     };
@@ -2630,8 +2629,9 @@ async fn handle_client_event(client_id: ClientId, event: ClientEvent, state: &Ap
                 .filter(|client| client.active_peer == Some(target_user_id))
                 .map(|client| client.user_id) else { return };
             if guard.blocks.contains(&(sender_id, target_user_id)) || guard.blocks.contains(&(target_user_id, sender_id)) { return; }
-            if let Some(target_client_id) = guard.clients.iter().find_map(|(candidate_id, client)|
-                (client.user_id == target_user_id).then_some(*candidate_id)) {
+            let target_client_ids = guard.clients.iter().filter_map(|(candidate_id, client)|
+                (client.user_id == target_user_id && client.active_peer == Some(sender_id)).then_some(*candidate_id)).collect::<Vec<_>>();
+            for target_client_id in target_client_ids {
                 send_event(&mut guard, target_client_id, ServerEvent::Typing { from_user_id: sender_id, is_typing });
             }
         }
@@ -2677,6 +2677,22 @@ fn send_event(state: &mut ChatState, client_id: ClientId, event: ServerEvent) {
     let failed = state.clients.get(&client_id).is_some_and(|client| client.tx.try_send(event).is_err());
     if !failed { return; }
     state.clients.remove(&client_id);
+}
+
+fn active_chat_target(
+    clients: &HashMap<ClientId, ClientEntry>,
+    user_id: UserId,
+    requested_target: Option<UserId>,
+) -> Option<UserId> {
+    let active_targets = clients.values()
+        .filter(|client| client.user_id == user_id)
+        .filter_map(|client| client.active_peer)
+        .collect::<HashSet<_>>();
+    match requested_target {
+        Some(target_id) if active_targets.contains(&target_id) => Some(target_id),
+        None if active_targets.len() == 1 => active_targets.into_iter().next(),
+        _ => None,
+    }
 }
 
 fn broadcast_presence(state: &mut ChatState) {
@@ -2951,7 +2967,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_chat_message, consume_rate_limit, immutable_username, page_chat_history, read_chat_history_file, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEvent, StoredChatMessage};
+    use super::{active_chat_target, append_chat_message, consume_rate_limit, immutable_username, page_chat_history, read_chat_history_file, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEntry, ClientEvent, ReportRequest, StoredChatMessage};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -3015,6 +3031,30 @@ mod tests {
     fn websocket_messages_carry_their_recipient_without_a_peer_pair() {
         let message: ClientEvent = serde_json::from_str(r#"{"type":"message","target_user_id":77,"text":"hello","client_id":"message-1"}"#).unwrap();
         assert!(matches!(message, ClientEvent::Message { target_user_id: 77, text, client_id } if text == "hello" && client_id == "message-1"));
+    }
+
+    #[test]
+    fn reports_resolve_the_requested_active_chat_across_multiple_tabs() {
+        let mut clients = HashMap::new();
+        let (first_tx, _) = tokio::sync::mpsc::channel(1);
+        let (second_tx, _) = tokio::sync::mpsc::channel(1);
+        clients.insert(1, ClientEntry { tx: first_tx, user_id: 7, session_hash: "session".to_string(), active_peer: Some(42) });
+        clients.insert(2, ClientEntry { tx: second_tx, user_id: 7, session_hash: "session".to_string(), active_peer: Some(43) });
+
+        assert_eq!(active_chat_target(&clients, 7, Some(43)), Some(43));
+        assert_eq!(active_chat_target(&clients, 7, Some(99)), None);
+        assert_eq!(active_chat_target(&clients, 7, None), None);
+
+        clients.get_mut(&2).unwrap().active_peer = Some(42);
+        assert_eq!(active_chat_target(&clients, 7, None), Some(42));
+    }
+
+    #[test]
+    fn report_requests_keep_legacy_payloads_compatible() {
+        let current: ReportRequest = serde_json::from_str(r#"{"reason":"Spam or scam","target_user_id":42}"#).unwrap();
+        assert_eq!(current.target_user_id, Some(42));
+        let legacy: ReportRequest = serde_json::from_str(r#"{"reason":"Spam or scam"}"#).unwrap();
+        assert_eq!(legacy.target_user_id, None);
     }
 
     #[test]
