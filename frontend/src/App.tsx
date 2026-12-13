@@ -12,6 +12,7 @@ type Person = {
   messages: Message[];
 };
 type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
+const COMPOSER_SUGGESTIONS_DISMISSED_KEY = 'strangerchat-composer-suggestions-dismissed';
 
 async function readApiJson<T>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
@@ -113,7 +114,7 @@ export function App() {
   chatStatusRef.current = chatStatus;
   const [chatMessages, setChatMessages] = useState<Message[]>([]);
   const [chatPeer, setChatPeer] = useState<Person | null>(null);
-  const [hasSentMessage, setHasSentMessage] = useState(false);
+  const [hasSentMessage, setHasSentMessage] = useState(() => localStorage.getItem(COMPOSER_SUGGESTIONS_DISMISSED_KEY) === 'true');
   const [strangerTyping, setStrangerTyping] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const chatBodyRef = useRef<HTMLDivElement>(null);
@@ -475,6 +476,7 @@ export function App() {
       socket.send(JSON.stringify({ type: 'typing', target_user_id: targetUserId, is_typing: false }));
       socket.send(JSON.stringify({ type: 'message', target_user_id: targetUserId, text, client_id: clientId }));
       setChatMessages((current) => [...current, { id: Date.now() + Math.random(), clientId, sending: true, text, from: 'me', time: formatTimestamp() }]);
+      localStorage.setItem(COMPOSER_SUGGESTIONS_DISMISSED_KEY, 'true');
       setHasSentMessage(true);
       setDraft('');
       setStrangerTyping(false);
@@ -541,7 +543,6 @@ export function App() {
         setStrangerTyping(false);
         setChatPeer(peer);
         if (!isSamePeer) {
-          setHasSentMessage(false);
           setChatMessages([]);
         }
         for (const [clientId, pending] of retryMessagesRef.current) {
@@ -676,7 +677,6 @@ export function App() {
     }
     setDirectChatOpen(true);
     setMobileChatOpen(true);
-    setHasSentMessage(false);
     setDraft('');
     setStrangerTyping(false);
     setChatPeer(directoryPeople.find((person) => person.id === targetUserId) ?? selectedPerson);
@@ -853,7 +853,7 @@ export function App() {
           {!directChatOpen && <div className="conversation-empty"><span className="empty-icon"><Icon name="people" /></span><strong>Choose someone from the users list</strong><p>See who's online, then open their profile to start a direct chat.</p></div>}
         </div>
         <div className="composer-wrap">
-          <div className="composer-suggestions"><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
+          <div className="composer-suggestions" aria-hidden={hasSentMessage} inert={hasSentMessage}><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
           <form className="composer" onSubmit={sendMessage}><textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={!directChatOpen ? 'Write a message…' : chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={!directChatOpen || chatStatus !== 'connected'} /><button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={!directChatOpen || chatStatus !== 'connected'}><Icon name="smile" /></button><button type="submit" className="send-button" disabled={!draft.trim() || !directChatOpen || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button></form>
           <p className="composer-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
         </div>
