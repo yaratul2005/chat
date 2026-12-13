@@ -9,11 +9,11 @@ type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them'; time: string; timestampMs?: number; read?: boolean; clientId?: string; sending?: boolean; failed?: boolean; uncertain?: boolean; delivered?: boolean; retryOnReconnect?: boolean };
 type Person = {
   id: number; name: string; username: string; age: number; gender: Gender; country: string; countryCode: string; bio: string; relationship: string;
-  avatarVersion: number;
+  avatarVersion: number; googleVerified: boolean;
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
-type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
+type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; google_verified?: boolean; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
 const COMPOSER_SUGGESTIONS_DISMISSED_KEY = 'strangerchat-composer-suggestions-dismissed';
 
 function lastConversationKey(userId: number) {
@@ -34,7 +34,7 @@ async function readApiJson<T>(response: Response): Promise<T> {
 function toPerson(profile: ServerProfile): Person {
   const country = profile.country === 'ZZ' ? undefined : emojiFlags.countryCode(profile.country);
   return {
-    id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0,
+    id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0, googleVerified: profile.google_verified === true,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
     online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: profile.unread ? 1 : 0, messages: [],
   };
@@ -142,15 +142,23 @@ function EmojiPickerControl({ dark, disabled, onSelect }: { dark: boolean; disab
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
   const latest = person.messages.at(-1);
   const countryFlag = countryFlagUrl(person.countryCode);
-  return <button className={`person-row${active ? ' selected' : ''}`} onClick={onClick} aria-pressed={active}>
-    <Avatar person={person} />
-    <span className="person-copy"><span className="person-line"><strong>{person.name}</strong><span className="person-age">{person.age}</span></span>
+  const profileUrl = `/profile?user=${person.id}`;
+  const openChatOnKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onClick();
+    }
+  };
+  return <div className={`person-row${active ? ' selected' : ''}`} role="listitem" tabIndex={0} aria-current={active ? 'true' : undefined} onClick={onClick} onKeyDown={openChatOnKeyboard}>
+    {person.googleVerified ? <a className="person-profile-avatar" href={profileUrl} aria-label={`View ${person.name}'s profile`} onClick={(event) => event.stopPropagation()}><Avatar person={person} /></a> : <Avatar person={person} />}
+    <span className="person-copy"><span className="person-line"><strong>{person.googleVerified ? <a className="person-profile-name" href={profileUrl} onClick={(event) => event.stopPropagation()}>{person.name}</a> : person.name}</strong><span className="person-age">{person.age}</span></span>
       <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <img className="country-flag" src={countryFlag} alt="" aria-hidden="true" loading="lazy" decoding="async" />}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label="Unread conversation">•</span>}
     {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
-  </button>;
+  </div>;
 }
 
 export function App() {
@@ -458,7 +466,7 @@ export function App() {
   const directoryPeople = filterInbox ? people : onlinePeople;
   const selectedPerson = directoryPeople.find((person) => person.id === activeId) ?? directoryPeople[0] ?? {
     id: 0, name: 'StrangerChat', username: '', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', bio: '', relationship: '', online: false, busy: false, waiting: false,
-    avatarVersion: 0, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
+    avatarVersion: 0, googleVerified: false, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
   const activePerson: Person = directChatOpen
     ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: (chatPeer ?? selectedPerson).online }
@@ -971,8 +979,8 @@ export function App() {
       <section className={`conversation${mobileChatOpen ? ' conversation-mobile-open' : ''}${hasSentMessage ? ' has-user-message' : ''}`} aria-label="Conversation">
         <header className="conversation-header">
           <button className="icon-button back-button" onClick={() => setMobileChatOpen(false)} aria-label="Back to people"><Icon name="back" /></button>
-          <Avatar person={activePerson} small />
-          <div className="conversation-person"><strong>{directChatOpen ? chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{conversationStatusLabel}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{activeCountryFlag && <img className="country-flag" src={activeCountryFlag} alt="" aria-hidden="true" />}{activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode}</span></>}</span></div>
+          {directChatOpen && activePerson.googleVerified ? <a className="conversation-profile-link conversation-avatar-link" href={`/profile?user=${activePerson.id}`} aria-label={`View ${activePerson.name}'s profile`}><Avatar person={activePerson} small /></a> : <Avatar person={activePerson} small />}
+          <div className="conversation-person"><strong>{directChatOpen ? activePerson.googleVerified ? <a className="conversation-profile-link" href={`/profile?user=${activePerson.id}`}>{chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}`}</a> : chatPeer ? `${chatPeer.name}, ${chatPeer.age}` : `${activePerson.name}, ${activePerson.age}` : 'Choose someone to chat'}</strong><span><i className={activePerson.online ? 'presence-mini is-online' : 'presence-mini'} />{conversationStatusLabel}{directChatOpen && <><span className="header-dot">·</span><span className="country-code" title={activePerson.country}>{activeCountryFlag && <img className="country-flag" src={activeCountryFlag} alt="" aria-hidden="true" />}{activePerson.countryCode === 'ZZ' ? activePerson.country : activePerson.countryCode}</span></>}</span></div>
           <div className="conversation-actions">{directChatOpen && chatStatus === 'connected' && <button className="safety-action block-action" onClick={blockActivePerson}><span>Block</span></button>}{directChatOpen && <button className="safety-action" disabled={chatStatus !== 'connected'} onClick={() => { setReported(false); setReportError(''); setReportNote(''); setReportOpen(true); }}><Icon name="flag" size={17} /><span>Report</span></button>}</div>
         </header>
         <div className="conversation-context"><span className="context-lock"><Icon name="shield" size={15} /></span><span>Direct one-to-one chat. Keep personal details private.</span><button onClick={() => setNotice('Never share your address, passwords, or financial details with someone you just met.')}>Learn more</button></div>
@@ -983,7 +991,7 @@ export function App() {
           {directChatOpen && historyHasMore && <button className="load-older-messages" type="button" onClick={loadOlderHistory} disabled={historyLoading}>{historyLoading ? 'Loading older messages…' : 'Load older messages'}</button>}
           <div className="day-divider"><span />Conversation history<span /></div>
           {activePerson.messages.map((message) => <div key={message.id} className={`message-row ${message.from === 'me' ? 'message-mine' : 'message-theirs'}`}>
-            {message.from === 'them' && <Avatar person={activePerson} small />}
+            {message.from === 'them' && (directChatOpen && activePerson.googleVerified ? <a className="conversation-profile-link conversation-avatar-link" href={`/profile?user=${activePerson.id}`} aria-label={`View ${activePerson.name}'s profile`}><Avatar person={activePerson} small /></a> : <Avatar person={activePerson} small />)}
             <div className="message-content"><div className="message-bubble">{message.text}</div><span className="message-meta">{message.time}{message.from === 'me' && (message.sending ? <span aria-label="Sending"> · Sending</span> : message.failed ? <span className="message-failed" role="status"> · Not sent</span> : message.uncertain ? <span role="status"> · Delivery unknown</span> : message.delivered ? <span className="message-read" aria-label="Delivered"> · Delivered <Icon name="check" size={13} /></span> : <span aria-label="Saved by server"> · Saved <Icon name="check" size={13} /></span>)}</span></div>
           </div>)}
           {strangerTyping && <div className="typing-indicator"><Avatar person={activePerson} small /><span><i /><i /><i /></span><em>{chatPeer?.name ?? 'They'} are typing</em></div>}

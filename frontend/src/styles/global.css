@@ -67,8 +67,34 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .profile-page-loading { min-height: 180px; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--muted); }
 .profile-page-spinner { width: 21px; height: 21px; border: 2px solid var(--line); border-top-color: var(--text); border-radius: 50%; animation: boot-spin 700ms linear infinite; }
 .profile-photo-section { display: flex; align-items: center; gap: 20px; }
-.profile-photo-preview { width: 96px; height: 96px; flex: 0 0 96px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 50%; color: var(--on-panel); background: var(--panel); font-size: 32px; font-weight: 700; }
+.profile-photo-preview { position: relative; width: 96px; height: 96px; flex: 0 0 96px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 50%; color: var(--on-panel); background: var(--panel); font-size: 32px; font-weight: 700; }
 .profile-photo-preview img { width: 100%; height: 100%; object-fit: cover; }
+.profile-upload-progress { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: rgba(15, 13, 20, .66); font-size: 12px; font-weight: 750; }
+.profile-upload-progress svg { position: absolute; width: 58px; height: 58px; transform: rotate(-90deg); }
+.profile-upload-track, .profile-upload-value { fill: none; stroke-width: 3; }
+.profile-upload-track { stroke: rgba(255, 255, 255, .28); }
+.profile-upload-value { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset 140ms linear; }
+.profile-upload-progress span { position: relative; }
+.profile-upload-error-backdrop { z-index: 310; }
+.profile-upload-error-modal h2 { margin: 8px 0 6px; font-size: 24px; letter-spacing: -.04em; }
+.profile-upload-error-modal > p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.profile-upload-error-modal .profile-form-actions { justify-content: flex-end; }
+.public-profile-card { max-width: 620px; margin: 0 auto; }
+.public-profile-header { display: flex; align-items: center; gap: 22px; }
+.public-profile-avatar { width: 112px; height: 112px; flex: 0 0 112px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 50%; color: var(--on-panel); background: var(--panel); font-size: 40px; font-weight: 700; }
+.public-profile-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.public-profile-title { min-width: 0; }
+.public-profile-title h2 { margin: 10px 0 1px; overflow-wrap: anywhere; font-size: clamp(24px, 5vw, 34px); line-height: 1.15; letter-spacing: -.045em; }
+.public-profile-title > p { margin: 0; color: var(--muted); font-size: 13px; }
+.public-profile-bio { margin-top: 28px; }
+.public-profile-bio h3 { margin: 0 0 7px; font-size: 12px; }
+.public-profile-bio p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.public-profile-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; padding: 0; margin: 25px 0 0; }
+.public-profile-details > div { min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.public-profile-details dt { margin-bottom: 4px; color: var(--muted); font-size: 10px; }
+.public-profile-details dd { margin: 0; color: var(--text); font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.public-profile-privacy { text-align: left; }
+.profile-page-footnote { line-height: 1.6; }
 .profile-photo-copy h2, .profile-locked-section h2 { margin: 0; font-size: 15px; }
 .profile-photo-copy p, .profile-locked-section > p { margin: 4px 0 12px; color: var(--muted); font-size: 11px; }
 .profile-photo-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
@@ -138,6 +164,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .people-list { min-height: 0; flex: 1; overflow: auto; padding: 2px 12px 10px; }
 .person-row { position: relative; width: 100%; min-height: 70px; display: flex; align-items: center; gap: 12px; padding: 10px 11px; border: 0; border-radius: 13px; text-align: left; background: transparent; cursor: pointer; transition: background var(--fast); }
 .person-row:hover, .person-row.selected { background: var(--surface); }
+.person-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.person-profile-avatar { display: inline-flex; flex: 0 0 44px; border-radius: 50%; text-decoration: none; }
+.person-profile-avatar:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.person-profile-name { color: inherit; text-decoration: none; }
+.person-profile-name:hover, .person-profile-name:focus-visible { text-decoration: underline; text-underline-offset: 2px; }
 .person-row.selected::before { position: absolute; top: 16px; bottom: 16px; left: 0; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); content: ''; }
 .avatar { position: relative; width: 44px; height: 44px; flex: 0 0 44px; display: inline-grid; place-items: center; border: 1px solid color-mix(in srgb, var(--text) 8%, transparent); border-radius: 50%; color: #3b302a; font-size: 15px; font-weight: 700; }
 .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
@@ -180,6 +211,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .conversation-header { min-height: 76px; display: flex; align-items: center; gap: 11px; padding: 0 28px; border-bottom: 1px solid var(--line); background: var(--surface-raised); }
 .conversation-person { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
 .conversation-person strong { overflow: hidden; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-profile-link { color: inherit; text-decoration: none; }
+.conversation-profile-link:hover, .conversation-profile-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.conversation-avatar-link { display: inline-flex; flex: 0 0 auto; border-radius: 50%; }
+.conversation-avatar-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .conversation-person > span { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .presence-mini { width: 6px; height: 6px; border: 1px solid var(--muted); border-radius: 50%; }
 .country-code { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 9px; letter-spacing: .08em; }
@@ -343,6 +378,10 @@ body:has(.message-alert) .toast { bottom: 102px; }
   .profile-verification-modal { padding: 26px 20px; }
   .profile-photo-section { align-items: flex-start; gap: 13px; }
   .profile-photo-preview { width: 72px; height: 72px; flex-basis: 72px; font-size: 25px; }
+  .public-profile-header { align-items: flex-start; gap: 14px; }
+  .public-profile-avatar { width: 78px; height: 78px; flex-basis: 78px; font-size: 29px; }
+  .public-profile-details { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .public-profile-details > div { padding: 11px; }
   .profile-photo-copy { min-width: 0; padding-top: 4px; }
   .profile-photo-copy p { font-size: 10px; }
   .profile-photo-actions { gap: 8px; }

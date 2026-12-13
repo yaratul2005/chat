@@ -1,17 +1,50 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 
 type Relationship = 'Single' | 'Taken' | 'Complicated';
-type Profile = { id: number; username: string; display_name?: string; age: number; gender: string; bio?: string; relationship?: string; avatar_version?: number; email?: string; google_linked?: boolean };
+type Profile = { id: number; username: string; display_name?: string; age: number; gender: string; country?: string; bio?: string; relationship?: string; avatar_version?: number; email?: string; google_linked?: boolean; google_verified?: boolean; online?: boolean };
 type ApiResult = { user?: Profile; username?: string; email?: string; google_linked?: boolean; authorization_url?: string; error?: { message?: string; code?: string } };
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
-async function responseData(response: Response): Promise<ApiResult> {
+async function responseData<T = ApiResult>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) throw new Error(`Unexpected server response (HTTP ${response.status}).`);
-  return await response.json() as ApiResult;
+  return await response.json() as T;
 }
 
-export default function ProfilePage() {
+function uploadAvatar(file: File, onProgress: (progress: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('avatar', file);
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/v1/me/avatar');
+    request.withCredentials = true;
+    request.timeout = 60000;
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
+    };
+    request.onload = () => {
+      let result: ApiResult;
+      try {
+        result = JSON.parse(request.responseText) as ApiResult;
+      } catch {
+        reject(new Error(`Unexpected server response (HTTP ${request.status}).`));
+        return;
+      }
+      if (request.status < 200 || request.status >= 300) {
+        reject(new Error(result.error?.message ?? 'The photo could not be uploaded.'));
+        return;
+      }
+      onProgress(100);
+      resolve();
+    };
+    request.onerror = () => reject(new Error('The photo upload was interrupted by a network error.'));
+    request.ontimeout = () => reject(new Error('The photo upload timed out. Check your connection and try again.'));
+    request.onabort = () => reject(new Error('The photo upload was cancelled.'));
+    request.send(form);
+  });
+}
+
+function OwnProfilePage() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [displayName, setDisplayName] = useState('');
   const [bio, setBio] = useState('');
@@ -27,15 +60,21 @@ export default function ProfilePage() {
   const [saving, setSaving] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState('');
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadError, setUploadError] = useState('');
+  const profileFormRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
-    if (!verificationOpen) return;
+    if (!verificationOpen && !uploadError) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setVerificationOpen(false);
+      if (event.key === 'Escape') {
+        setVerificationOpen(false);
+        setUploadError('');
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [verificationOpen]);
+  }, [verificationOpen, uploadError]);
 
   useEffect(() => {
     const outcome = new URLSearchParams(window.location.search).get('google');
@@ -119,11 +158,13 @@ export default function ProfilePage() {
       if (!detailsResponse.ok) throw new Error(details.error?.message ?? 'Could not save your profile details.');
 
       if (avatarFile) {
-        const form = new FormData();
-        form.append('avatar', avatarFile);
-        const avatarResponse = await fetch('/api/v1/me/avatar', { method: 'POST', credentials: 'same-origin', body: form });
-        const avatarResult = await responseData(avatarResponse);
-        if (!avatarResponse.ok) throw new Error(avatarResult.error?.message ?? 'Your details were saved, but the photo could not be updated.');
+        setUploadProgress(0);
+        try {
+          await uploadAvatar(avatarFile, setUploadProgress);
+        } catch (reason) {
+          setUploadError(reason instanceof Error ? reason.message : 'The photo could not be uploaded.');
+          return;
+        }
       } else if (removeAvatar) {
         const avatarResponse = await fetch('/api/v1/me/avatar', { method: 'DELETE', credentials: 'same-origin' });
         const avatarResult = await responseData(avatarResponse);
@@ -134,6 +175,7 @@ export default function ProfilePage() {
       setError(reason instanceof Error ? reason.message : 'Could not save your profile.');
     } finally {
       setSaving(false);
+      setUploadProgress(null);
     }
   }
 
@@ -163,13 +205,13 @@ export default function ProfilePage() {
       <a className="profile-back-link" href="/chat"><span aria-hidden="true">←</span> Back to chat</a>
     </header>
     <div className="profile-page-content">
-      <div className="profile-page-heading"><span className="eyebrow">YOUR ACCOUNT</span><h1>Your profile</h1><p>Share a little about yourself with people you meet.</p></div>
-      {loading ? <section className="profile-page-card profile-page-loading" role="status"><span className="profile-page-spinner" /><span>Loading your profile…</span></section> : profile ? <form className="profile-page-card" onSubmit={saveProfile}>
+      <div className="profile-page-heading"><span className="eyebrow">YOUR ACCOUNT</span><h1>Your profile</h1><p>Connect Google to share your public profile with signed-in users. Your email remains private.</p></div>
+      {loading ? <section className="profile-page-card profile-page-loading" role="status"><span className="profile-page-spinner" /><span>Loading your profile…</span></section> : profile ? <form ref={profileFormRef} className="profile-page-card" onSubmit={saveProfile}>
         <section className="profile-email-section" aria-labelledby="email-status-title"><div><h2 id="email-status-title">Google account</h2><p>{googleLinked ? <>Connected as <strong>{email}</strong></> : 'Connect Google to unlock profile editing.'}</p></div><span className={`email-status-pill${googleLinked ? ' email-status-verified' : ''}`}>{googleLinked ? 'Connected' : 'Not connected'}</span><button className="profile-secondary-button" type="button" disabled={googleLinked} onClick={() => { setError(''); setOauthMessage(''); setVerificationOpen(true); }}>{googleLinked ? 'Google connected' : <><img className="google-button-icon" src="/google.svg" alt="" />Connect Google</>}</button></section>
         <div className="profile-form-divider" />
         <div className="profile-edit-area">
           <section className="profile-photo-section" aria-labelledby="photo-title">
-            <div className="profile-photo-preview">{avatarSource ? <img src={avatarSource} alt="Profile preview" /> : <span aria-hidden="true">{(displayName || profile.username).slice(0, 1).toUpperCase()}</span>}</div>
+            <div className="profile-photo-preview">{avatarSource ? <img src={avatarSource} alt="Profile preview" /> : <span aria-hidden="true">{(displayName || profile.username).slice(0, 1).toUpperCase()}</span>}{uploadProgress !== null && <div className="profile-upload-progress" role="progressbar" aria-label="Profile photo upload progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><svg viewBox="0 0 42 42" aria-hidden="true"><circle className="profile-upload-track" cx="21" cy="21" r="17" /><circle className="profile-upload-value" cx="21" cy="21" r="17" strokeDasharray="107" strokeDashoffset={107 - (107 * uploadProgress) / 100} /></svg><span>{uploadProgress}%</span></div>}</div>
             <div className="profile-photo-copy"><h2 id="photo-title">Profile photo</h2><p>Use a JPEG, PNG, or WebP image under 2 MB.</p><div className="profile-photo-actions"><label className={`profile-secondary-button${!googleLinked ? ' profile-button-disabled' : ''}`} htmlFor="profile-avatar">Choose image<input id="profile-avatar" type="file" accept="image/jpeg,image/png,image/webp" disabled={!googleLinked} onChange={(event) => { chooseAvatar(event.currentTarget.files?.[0]); event.currentTarget.value = ''; }} /></label>{(profile.avatar_version || avatarFile) && <button type="button" className="profile-text-button" disabled={!googleLinked} onClick={() => { setAvatarFile(null); setRemoveAvatar(true); }}>Remove photo</button>}</div></div>
           </section>
           <div className="profile-form-divider" />
@@ -183,10 +225,74 @@ export default function ProfilePage() {
         </div>
         {error && <p className="profile-page-error" role="alert">{error}</p>}
         {oauthMessage && <p className={`profile-page-${googleLinked ? 'success' : 'error'}`} role="status">{oauthMessage}</p>}
-        <div className="profile-form-actions"><a href="/chat">Cancel</a><button className="primary-button" type="submit" disabled={saving || (googleLinked && !relationship)}>{saving ? 'Saving…' : googleLinked ? 'Save profile' : 'Connect Google'}</button></div>
+        <div className="profile-form-actions"><a href="/chat">Cancel</a><button className="primary-button" type="submit" disabled={saving || (googleLinked && !relationship)}>{saving ? uploadProgress === null ? 'Saving…' : `Uploading ${uploadProgress}%` : googleLinked ? 'Save profile' : 'Connect Google'}</button></div>
       </form> : <section className="profile-page-card profile-page-error-state"><h2>Profile unavailable</h2><p>{error || 'We could not load your account.'}</p><a className="primary-button" href="/chat">Return to chat</a></section>}
-      <p className="profile-page-footnote">Your username, age, and gender stay locked to protect your account identity.</p>
+      <p className="profile-page-footnote">Your username, age, and gender stay locked to protect your account identity. Once Google is connected, your display name, photo, bio, relationship status, and these profile details can be viewed by other signed-in users.</p>
     </div>
     {verificationOpen && <div className="modal-backdrop profile-verification-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !googleBusy) setVerificationOpen(false); }}><section className="modal-card profile-verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title"><button className="modal-close icon-button" type="button" aria-label="Close Google connection" disabled={googleBusy} onClick={() => setVerificationOpen(false)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="profile-verification-icon google-icon"><img src="/google.svg" alt="" /></span><span className="eyebrow">ACCOUNT SECURITY</span><h2 id="verification-title">Connect your Google account</h2><p>Use a Google account with a verified email to unlock profile edits. StrangerChat receives your Google account ID and email address only; it does not get access to Gmail or Drive.</p>{oauthMessage && <p className="profile-page-error" role="alert">{oauthMessage}</p>}<div className="profile-form-actions"><button className="profile-text-button" type="button" disabled={googleBusy} onClick={() => setVerificationOpen(false)}>Cancel</button><button className="primary-button google-continue-button" type="button" disabled={googleBusy} onClick={beginGoogleOAuth}><img src="/google.svg" alt="" />{googleBusy ? 'Connecting…' : 'Continue with Google'}</button></div><p className="profile-page-footnote">Connecting Google verifies this profile. It does not restore an anonymous chat session if that session expires.</p></section></div>}
+    {uploadError && <div className="modal-backdrop profile-upload-error-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUploadError(''); }}><section className="modal-card profile-upload-error-modal" role="alertdialog" aria-modal="true" aria-labelledby="upload-error-title" aria-describedby="upload-error-description"><button className="modal-close icon-button" type="button" aria-label="Close upload error" onClick={() => setUploadError('')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="eyebrow">PHOTO NOT UPDATED</span><h2 id="upload-error-title">Upload didn’t finish</h2><p id="upload-error-description">{uploadError} Your other profile details were saved. Your selected photo is still available to retry.</p><div className="profile-form-actions"><button className="secondary-button" type="button" onClick={() => setUploadError('')}>Close</button><button className="primary-button" type="button" onClick={() => { setUploadError(''); profileFormRef.current?.requestSubmit(); }}>Retry upload</button></div></section></div>}
   </main>;
+}
+
+function PublicProfilePage({ userId }: { userId: string }) {
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    if (!/^\d+$/.test(userId)) {
+      setError('That profile link is invalid.');
+      setLoading(false);
+      return () => { active = false; };
+    }
+    fetch(`/api/v1/users/${encodeURIComponent(userId)}/profile`, { credentials: 'same-origin', cache: 'no-store' })
+      .then(async (response) => {
+        const result = await responseData<Profile & { error?: { message?: string } }>(response);
+        if (!response.ok) throw new Error(result.error?.message ?? 'That profile is unavailable.');
+        return result;
+      })
+      .then((result) => {
+        if (active) setProfile(result);
+      })
+      .catch((reason) => {
+        if (active) setError(reason instanceof Error ? reason.message : 'That profile is unavailable.');
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [userId]);
+
+  const country = profile?.country && profile.country !== 'ZZ' ? profile.country : '';
+  const avatar = profile?.avatar_version ? `/api/v1/users/${profile.id}/avatar?v=${profile.avatar_version}` : '';
+
+  return <main className="profile-page">
+    <header className="profile-page-header">
+      <a className="profile-page-brand" href="/chat"><span className="profile-page-brand-mark">SC</span><strong>StrangerChat</strong></a>
+      <a className="profile-back-link" href="/chat"><span aria-hidden="true">←</span> Back to chat</a>
+    </header>
+    <div className="profile-page-content">
+      <div className="profile-page-heading"><span className="eyebrow">COMMUNITY PROFILE</span><h1>About this person</h1><p>Profile details shared with the StrangerChat community.</p></div>
+      {loading ? <section className="profile-page-card profile-page-loading" role="status"><span className="profile-page-spinner" /><span>Loading profile…</span></section>
+        : error || !profile ? <section className="profile-page-card profile-page-error-state"><h2>Profile unavailable</h2><p>{error || 'That profile could not be found.'}</p><a className="primary-button" href="/chat">Return to chat</a></section>
+          : <article className="profile-page-card public-profile-card">
+            <header className="public-profile-header">
+              <div className="public-profile-avatar">{avatar ? <img src={avatar} alt={`${profile.display_name?.trim() || profile.username}'s profile`} /> : <span aria-hidden="true">{(profile.display_name?.trim() || profile.username).slice(0, 1).toUpperCase()}</span>}</div>
+              <div className="public-profile-title"><span className="email-status-pill email-status-verified">Google verified</span><h2>{profile.display_name?.trim() || profile.username}</h2><p>@{profile.username}</p></div>
+            </header>
+            {profile.bio?.trim() && <section className="public-profile-bio"><h3>About</h3><p>{profile.bio}</p></section>}
+            <dl className="public-profile-details">
+              <div><dt>Age</dt><dd>{profile.age}</dd></div>
+              <div><dt>Gender</dt><dd>{profile.gender}</dd></div>
+              {country && <div><dt>Country</dt><dd>{country}</dd></div>}
+              {profile.relationship && <div><dt>Relationship</dt><dd>{profile.relationship}</dd></div>}
+            </dl>
+            <p className="profile-page-footnote public-profile-privacy">This profile is visible because its owner connected a verified Google account. Their email address is never shown here.</p>
+          </article>}
+    </div>
+  </main>;
+}
+
+export default function ProfilePage() {
+  const userId = new URLSearchParams(window.location.search).get('user');
+  return userId === null ? <OwnProfilePage /> : <PublicProfilePage userId={userId} />;
 }

@@ -123,12 +123,29 @@ struct Profile {
     relationship: String,
     #[serde(default)]
     avatar_version: u64,
+    #[serde(default)]
+    google_verified: bool,
     age: u8,
     gender: String,
     country: String,
     online: bool,
     busy: bool,
     waiting: bool,
+}
+
+#[derive(Serialize)]
+struct PublicProfile {
+    id: UserId,
+    username: String,
+    display_name: String,
+    age: u8,
+    gender: String,
+    country: String,
+    bio: String,
+    relationship: String,
+    avatar_version: u64,
+    online: bool,
+    google_verified: bool,
 }
 
 struct ClientEntry {
@@ -614,14 +631,14 @@ impl MongoStore {
         for record in records {
             let Some(token_hash) = record.get_str("_id").ok().map(str::to_string) else { continue };
             let Some(profile_doc) = record.get_document("profile").ok() else { continue };
-            let Ok(profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
-            let mut profile = profile;
+            let Ok(mut profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
+            let google_sub = record.get_str("google_sub").ok().map(str::to_string);
+            profile.google_verified = google_sub.is_some();
             profile.online = false;
             profile.busy = false;
             profile.waiting = false;
             let ip_hash = record.get_str("ip_hash").unwrap_or_default().to_string();
             let email = record.get_str("email").unwrap_or_default().to_ascii_lowercase();
-            let google_sub = record.get_str("google_sub").ok().map(str::to_string);
             let Some(expires_at_ms) = record.get_datetime("expires_at").ok().map(|date| date.timestamp_millis()) else { continue };
             guard.sessions.insert(token_hash, StoredSession {
                 profile,
@@ -1023,6 +1040,7 @@ async fn main() {
         .route("/api/v1/auth/google/callback", get(google_oauth_callback))
         .route("/api/v1/me/profile", put(update_profile_details))
         .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
+        .route("/api/v1/users/{user_id}/profile", get(get_public_profile))
         .route("/api/v1/users", get(list_users))
         .route("/api/v1/inbox", get(list_inbox))
         .route("/api/v1/chats/{peer_id}/messages", get(list_chat_messages))
@@ -1599,7 +1617,7 @@ async fn create_session(
 
     let now = Instant::now();
     let country = request_country(&headers, &state);
-    let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
+    let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, google_verified: pending_google_signup.is_some(), age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
     let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     let ip_ciphertext = state.ip_encryption_key.as_ref().and_then(|key| encrypt_ip(&request_ip_address, key));
@@ -1891,6 +1909,7 @@ async fn google_oauth_callback(
     match mongo.sessions.update_one(doc! { "_id": session_hash }, doc! { "$set": {
         "email": &email,
         "google_sub": &claims.sub,
+        "profile.google_verified": true,
     } }).await {
         Ok(update) if update.matched_count == 1 => {},
         Err(error) if error.to_string().contains("E11000") => return google_oauth_redirect(&state, "identity_in_use"),
@@ -1899,6 +1918,7 @@ async fn google_oauth_callback(
     if let Some(session) = state.inner.lock().await.sessions.get_mut(session_hash) {
         session.email = email;
         session.google_sub = Some(claims.sub);
+        session.profile.google_verified = true;
     }
     google_oauth_redirect(&state, "linked")
 }
@@ -2196,10 +2216,47 @@ async fn list_users(
     Ok(Json(UsersResponse { users, online_count }))
 }
 
+async fn get_public_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<UserId>,
+) -> Result<Json<PublicProfile>, ApiError> {
+    let current = authenticated_profile(&headers, &state).await?;
+    let guard = state.inner.lock().await;
+    if guard.blocks.contains(&(current.id, user_id)) || guard.blocks.contains(&(user_id, current.id)) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "profile_not_found", "That public profile is unavailable."));
+    }
+    let Some(target) = guard.sessions.values().find(|session| {
+        session.profile.id == user_id
+            && session.expires_at > Instant::now()
+            && session.google_sub.is_some()
+    }) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "profile_not_found", "That public profile is unavailable."));
+    };
+    let profile = &target.profile;
+    let public_profile = PublicProfile {
+        id: profile.id,
+        username: profile.username.clone(),
+        display_name: profile.display_name.clone(),
+        age: profile.age,
+        gender: profile.gender.clone(),
+        country: profile.country.clone(),
+        bio: profile.bio.clone(),
+        relationship: profile.relationship.clone(),
+        avatar_version: profile.avatar_version,
+        online: guard.clients.values().any(|client| client.user_id == user_id),
+        google_verified: true,
+    };
+    Ok(Json(public_profile))
+}
+
 async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<InboxResponse>, ApiError> {
     let current = authenticated_profile(&headers, &state).await?;
     let guard = state.inner.lock().await;
     let online_users = guard.clients.values().map(|client| client.user_id).collect::<HashSet<_>>();
+    let verified_users = guard.sessions.values().filter_map(|session| {
+        session.google_sub.as_ref().map(|_| session.profile.id)
+    }).collect::<HashSet<_>>();
     let mut user_ids = HashSet::new();
     let mut conversations = Vec::new();
     let blocked_users = guard.blocks.iter().filter_map(|(blocker, blocked)| {
@@ -2227,6 +2284,7 @@ async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result
             let Ok(mut profile) = mongodb::bson::from_document::<Profile>(profile_doc.clone()) else { continue };
             if profile.id == current.id || blocked_users.contains(&profile.id) || !user_ids.insert(profile.id) { continue; }
             profile.online = online_users.contains(&profile.id);
+            profile.google_verified = verified_users.contains(&profile.id);
             profile.busy = false;
             profile.waiting = false;
             conversations.push(InboxConversation { profile, unread });
