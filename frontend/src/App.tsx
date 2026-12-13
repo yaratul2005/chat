@@ -16,6 +16,10 @@ type Person = {
 type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
 const COMPOSER_SUGGESTIONS_DISMISSED_KEY = 'strangerchat-composer-suggestions-dismissed';
 
+function lastConversationKey(userId: number) {
+  return `strangerchat-last-conversation:${userId}`;
+}
+
 async function readApiJson<T>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) {
@@ -168,6 +172,7 @@ export function App() {
   const shouldAutoScrollRef = useRef(true);
   const pendingTargetRef = useRef<number | undefined>(undefined);
   const activeChatTargetRef = useRef<number | undefined>(undefined);
+  const restoredConversationSessionRef = useRef<number | null>(null);
   const requestedTargetRef = useRef<number | undefined>(undefined);
   const chatRequestIdRef = useRef('');
   const outgoingTextRef = useRef(new Map<string, { text: string; targetUserId: number }>());
@@ -529,6 +534,17 @@ export function App() {
         const existing = new Map(current.map((person) => [person.id, person]));
         return conversations.map((person) => ({ ...existing.get(person.id), ...person }));
       });
+      if (restoredConversationSessionRef.current !== sessionUser?.id && sessionUser) {
+        restoredConversationSessionRef.current = sessionUser.id;
+        const savedPeerId = Number(localStorage.getItem(lastConversationKey(sessionUser.id)));
+        const restoredPeer = conversations.find((person) => person.id === savedPeerId) ?? conversations[0];
+        if (restoredPeer) {
+          setSection('inbox');
+          setFilterInbox(true);
+          setActiveId(restoredPeer.id);
+          startDirectChat(restoredPeer.id);
+        }
+      }
     } catch {
       // Keep the live chat available if inbox refresh is temporarily unavailable.
     }
@@ -706,6 +722,7 @@ export function App() {
         activeChatTargetRef.current = undefined;
         pendingTargetRef.current = undefined;
         requestedTargetRef.current = undefined;
+        if (sessionUser) localStorage.removeItem(lastConversationKey(sessionUser.id));
         setChatStatus('disconnected');
         setChatPeer(null);
         setStrangerTyping(false);
@@ -720,6 +737,7 @@ export function App() {
           activeChatTargetRef.current = undefined;
           pendingTargetRef.current = undefined;
           requestedTargetRef.current = undefined;
+          if (sessionUser) localStorage.removeItem(lastConversationKey(sessionUser.id));
           setChatStatus('disconnected');
           setNotice('That person is no longer available. Choose someone else from the users list.');
         } else if (data.code === 'storage_unavailable' || data.code === 'rate_limited') {
@@ -755,6 +773,7 @@ export function App() {
 
   function startDirectChat(targetUserId: number) {
     if (!sessionUser) { setProfileOpen(true); return; }
+    localStorage.setItem(lastConversationKey(sessionUser.id), String(targetUserId));
     if (activeChatTargetRef.current !== undefined && activeChatTargetRef.current !== targetUserId) {
       for (const [clientId, pending] of retryMessagesRef.current) {
         if (pending.targetUserId === activeChatTargetRef.current) retryMessagesRef.current.delete(clientId);
@@ -879,6 +898,7 @@ export function App() {
       const response = await fetch(`/api/v1/blocks/${chatPeer.id}`, { method: 'PUT', credentials: 'same-origin' });
       if (!response.ok) throw new Error('Could not block this person. Try again.');
       setReportOpen(false);
+      if (sessionUser) localStorage.removeItem(lastConversationKey(sessionUser.id));
       activeChatTargetRef.current = undefined;
       pendingTargetRef.current = undefined;
       requestedTargetRef.current = undefined;
