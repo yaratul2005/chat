@@ -448,6 +448,7 @@ body:has(.message-alert) .toast { bottom: 102px; }
   .mobile-nav-item:hover, .mobile-nav-item:focus-visible { color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 64%, transparent); }
   .mobile-nav-item:focus-visible { color: var(--text); background: var(--surface); }
   .mobile-nav-item:active { transform: scale(.94); }
+  .mobile-nav-profile img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
   .mobile-nav-item.mobile-nav-active { color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 76%, transparent); }
   .mobile-nav-item:focus-visible, .mobile-nav-home:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
   .mobile-nav-badge { position: absolute; top: 1px; right: 0; min-width: 17px; height: 17px; display: grid; place-items: center; padding: 0 4px; border: 2px solid var(--surface-raised); border-radius: var(--radius-full); color: var(--on-danger); background: var(--danger); font-size: 9px; font-weight: 700; }
