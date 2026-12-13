@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import emojiFlags from 'emoji-flags';
-import { House, LifeBuoy, MessageCircle, Settings2, UserRound } from 'lucide-react';
+import { House, LifeBuoy, Menu, MessageCircle, Settings2, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
 
 type Gender = 'Male' | 'Female';
@@ -131,6 +131,7 @@ export function App() {
   const [filter, setFilter] = useState<'All' | Gender>('All');
   const [draft, setDraft] = useState('');
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [mobileDockMode, setMobileDockMode] = useState<'compose' | 'navigation'>('navigation');
   const [dark, setDark] = useState(() => localStorage.getItem('strangerchat-theme') === 'dark' || (!localStorage.getItem('strangerchat-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches));
   const [reportOpen, setReportOpen] = useState(false);
   const [reported, setReported] = useState(false);
@@ -389,6 +390,7 @@ export function App() {
       ? activePerson.online ? 'Online' : 'Offline · messages will be saved'
       : chatStatus === 'connecting' ? 'Connecting…' : 'Choose a person';
   const unreadTotal = inboxCount;
+  const mobileComposerMode = mobileChatOpen && directChatOpen && mobileDockMode === 'compose';
   const visiblePeople = useMemo(() => directoryPeople.filter((person) => {
     return filterInbox || filter === 'All' || person.gender === filter;
   }), [directoryPeople, filter, filterInbox]);
@@ -399,6 +401,7 @@ export function App() {
       setDirectChatOpen(true);
       setChatStatus('connected');
       setMobileChatOpen(true);
+      setMobileDockMode('compose');
       return;
     }
     startDirectChat(person.id);
@@ -538,6 +541,7 @@ export function App() {
         pendingTargetRef.current = undefined;
         setDirectChatOpen(true);
         setMobileChatOpen(true);
+        setMobileDockMode('compose');
         setActiveId(peer.id);
         setChatStatus('connected');
         setStrangerTyping(false);
@@ -677,6 +681,7 @@ export function App() {
     }
     setDirectChatOpen(true);
     setMobileChatOpen(true);
+    setMobileDockMode('compose');
     setDraft('');
     setStrangerTyping(false);
     setChatPeer(directoryPeople.find((person) => person.id === targetUserId) ?? selectedPerson);
@@ -803,7 +808,7 @@ export function App() {
     }
   }
 
-  return <div className={`app-shell${mobileChatOpen ? ' mobile-chat-open' : ''}`} aria-busy={profileLoading}>
+  return <div className={`app-shell${mobileChatOpen ? ' mobile-chat-open' : ''}${mobileComposerMode ? ' mobile-chat-composing' : ''}${hasSentMessage ? ' has-user-message' : ''}`} aria-busy={profileLoading}>
     <aside className="rail" aria-label="Main navigation">
       <a className="brand-mark" href="#home" aria-label="StrangerChat home"><Icon name="chat" size={22} /></a>
       <nav className="rail-nav">
@@ -860,16 +865,29 @@ export function App() {
       </section>
     </main>
 
-    <nav className={`mobile-bottom-nav${filterInbox ? ' mobile-bottom-nav-inbox' : ''}`} aria-label="Mobile navigation">
-      <svg className="mobile-nav-surface" viewBox="0 0 360 64" preserveAspectRatio="none" aria-hidden="true"><path d="M32 0h98c21 0 23 25 50 25s29-25 50-25h98a32 32 0 0 1 32 32v0a32 32 0 0 1-32 32H32A32 32 0 0 1 0 32v0A32 32 0 0 1 32 0Z" /></svg>
-      <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-      <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}</button>
-      <span className="mobile-nav-spacer" aria-hidden="true" />
-      <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-      <a className="mobile-nav-item mobile-nav-support" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>
-      <button className={`mobile-nav-home${!filterInbox ? ' mobile-nav-home-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); setMobileChatOpen(false); }} aria-label="Home, discover people" aria-current={!filterInbox ? 'page' : undefined}><House size={22} strokeWidth={1.8} aria-hidden="true" /></button>
-      <span className="mobile-nav-indicator" aria-hidden="true" />
-    </nav>
+    <div className={`mobile-dock${hasSentMessage ? ' has-user-message' : ''}`}>
+      <nav className={`mobile-bottom-nav mobile-dock-view${filterInbox ? ' mobile-bottom-nav-inbox' : ''}${mobileComposerMode ? ' mobile-dock-view-hidden' : ''}`} aria-label="Mobile navigation" aria-hidden={mobileComposerMode} inert={mobileComposerMode}>
+        <svg className="mobile-nav-surface" viewBox="0 0 360 64" preserveAspectRatio="none" aria-hidden="true"><path d="M32 0h98c21 0 23 25 50 25s29-25 50-25h98a32 32 0 0 1 32 32v0a32 32 0 0 1-32 32H32A32 32 0 0 1 0 32v0A32 32 0 0 1 32 0Z" /></svg>
+        <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+        <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); setMobileDockMode('navigation'); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}</button>
+        <span className="mobile-nav-spacer" aria-hidden="true" />
+        <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+        {mobileChatOpen && directChatOpen
+          ? <button className="mobile-nav-item mobile-nav-return" onClick={() => setMobileDockMode('compose')} aria-label="Return to chat composer"><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+          : <a className="mobile-nav-item mobile-nav-support" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>}
+        <button className={`mobile-nav-home${!filterInbox ? ' mobile-nav-home-active' : ''}`} onClick={() => { setSection('people'); setFilterInbox(false); setMobileChatOpen(false); setMobileDockMode('navigation'); }} aria-label="Home, discover people" aria-current={!filterInbox ? 'page' : undefined}><House size={22} strokeWidth={1.8} aria-hidden="true" /></button>
+        <span className="mobile-nav-indicator" aria-hidden="true" />
+      </nav>
+      {mobileChatOpen && directChatOpen && <div className={`mobile-chat-dock mobile-dock-view${mobileComposerMode ? '' : ' mobile-dock-view-hidden'}`} aria-hidden={!mobileComposerMode} inert={!mobileComposerMode}>
+        <div className="composer-suggestions" aria-hidden={hasSentMessage} inert={hasSentMessage}><span>Try saying</span>{['Hey, how is your day?', 'What are you into?'].map((suggestion) => <button key={suggestion} onClick={() => updateDraft(suggestion)}>{suggestion}</button>)}</div>
+        <form className="composer mobile-dock-composer" onSubmit={sendMessage}>
+          <button type="button" className="composer-tool mobile-dock-toggle" onClick={() => setMobileDockMode('navigation')} aria-label="Show navigation"><Menu size={19} aria-hidden="true" /></button>
+          <textarea value={draft} onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleComposerKey} rows={1} placeholder={chatStatus === 'connected' ? 'Write a message…' : chatStatus === 'connecting' ? 'Reconnecting to chat…' : 'Choose someone online to chat'} aria-label="Write a message" maxLength={2000} disabled={chatStatus !== 'connected'} />
+          <button type="button" className="composer-tool emoji-tool" aria-label="Add an emoji" onClick={() => updateDraft(`${draft}${draft ? ' ' : ''}😊`)} disabled={chatStatus !== 'connected'}><Icon name="smile" /></button>
+          <button type="submit" className="send-button" disabled={!draft.trim() || chatStatus !== 'connected'} aria-label="Send message"><Icon name="send" size={18} /></button>
+        </form>
+      </div>}
+    </div>
 
     {profileOpen && <div className="modal-backdrop" role="presentation"><section className="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><button className="modal-close icon-button" aria-label="Close profile setup" onClick={() => { if (sessionUser) setProfileOpen(false); }}><Icon name="close" /></button><span className="modal-mark"><Icon name="chat" size={24} /></span>{!sessionUser && signupMethod === 'choose' ? <><span className="eyebrow">Welcome to strangerchat</span><h2 id="profile-title">How would you like to join?</h2><p>Chat anonymously as a guest, or use Google to verify your account and unlock profile editing.</p><div className="signup-methods"><button className="signup-method-card" type="button" onClick={() => { setSignupMethod('guest'); setProfileError(''); }}><span className="signup-method-icon"><UserRound size={20} aria-hidden="true" /></span><span className="signup-method-copy"><strong>Continue as a guest</strong><small>Start chatting without linking an account.</small></span><span className="signup-method-arrow" aria-hidden="true">→</span></button><button className="signup-method-card" type="button" disabled={googleSignupBusy} onClick={() => void beginGoogleSignup()}><span className="signup-method-icon"><img src="/google.svg" alt="" /></span><span className="signup-method-copy"><strong>{googleSignupBusy ? 'Opening Google…' : 'Continue with Google'}</strong><small>Verify your email, then create your chat profile.</small></span><span className="signup-method-arrow" aria-hidden="true">→</span></button></div>{profileError && <p className="field-error" role="alert">{profileError}</p>}<p className="signup-method-note">Your chat profile stays linked to this browser session. Google verification does not restore a session after it expires.</p></> : <><button className="signup-back-button" type="button" onClick={() => { setSignupMethod('choose'); setProfileError(''); }} hidden={Boolean(sessionUser) || signupMethod !== 'guest'}>← Choose another option</button><span className="eyebrow">{signupMethod === 'google-verified' && !sessionUser ? 'GOOGLE VERIFIED' : 'Welcome to strangerchat'}</span><h2 id="profile-title">{signupMethod === 'google-verified' && !sessionUser ? <>Finish your profile<br />and say hello.</> : <>Good conversations<br />start with hello.</>}</h2><p>{signupMethod === 'google-verified' && !sessionUser ? 'Your Google account is verified. Choose your username, age, and gender to complete account creation.' : 'Choose a name and we’ll find a friendly face to start with. You can stay anonymous.'}</p><form onSubmit={startProfile}><label className="field-label" htmlFor="profile-name">Username (optional)</label><input className="text-field" id="profile-name" autoComplete="nickname" maxLength={20} value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="3–20 letters, numbers, or underscores" disabled={Boolean(sessionUser)} aria-describedby="profile-name-note" /><small className="profile-name-note" id="profile-name-note">{sessionUser ? 'This username is permanent. Only an administrator can delete your profile.' : 'Choose carefully: usernames cannot be changed after you create your profile.'}</small><div className="profile-fields"><div><label className="field-label" htmlFor="profile-age">Your age</label><input className="text-field" id="profile-age" type="number" inputMode="numeric" min="18" max="99" value={profileAge} onChange={(event) => setProfileAge(event.target.value)} placeholder="18+" required /></div><fieldset className="gender-field"><legend className="field-label">Gender</legend><div className="gender-options">{(['Female', 'Male'] as const).map((gender) => <label key={gender} className={profileGender === gender ? 'gender-selected' : ''}><input type="radio" name="profile-gender" value={gender} checked={profileGender === gender} onChange={() => setProfileGender(gender)} required /><span>{gender}</span></label>)}</div></fieldset></div><label className="age-consent"><input type="checkbox" required /><span>I confirm that I am 18 or older and agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>{!sessionUser && signupMethod !== 'google-verified' && <div className="turnstile-wrap">{turnstileConfig?.enabled && turnstileConfig.site_key ? <TurnstileWidget key={signupWidgetKey} siteKey={turnstileConfig.site_key} action="signup" onToken={setSignupTurnstileToken} onError={() => setProfileError('Cloudflare verification could not load. Please refresh and try again.')} /> : <p className="turnstile-message">{turnstileConfig ? 'Cloudflare bot protection is not configured. Please try again later.' : 'Loading security check…'}</p>}</div>}{profileError && <p className="field-error" role="alert">{profileError}</p>}<button className="primary-button" type="submit" disabled={profileSaving || (!sessionUser && signupMethod !== 'google-verified' && (!turnstileConfig?.enabled || !signupTurnstileToken))}>{profileSaving ? 'Saving profile…' : sessionUser ? 'Save profile' : signupMethod === 'google-verified' ? 'Create account' : 'Start chatting'} <span>→</span></button></form><div className="modal-safety"><Icon name="shield" size={16} /> Session stays available for 29 days after your last activity; chat history is kept for up to 24 hours.</div></>}</section></div>}
 
