@@ -28,7 +28,7 @@ use std::{
     sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncWriteExt, sync::{mpsc, Mutex}};
+use tokio::{io::{AsyncBufReadExt, AsyncWriteExt}, sync::{mpsc, Mutex}};
 use tower_http::services::{ServeDir, ServeFile};
 
 type ClientId = u64;
@@ -223,6 +223,7 @@ struct InboxConversation {
 #[derive(Serialize)]
 struct ChatHistoryResponse {
     messages: Vec<ChatHistoryMessage>,
+    has_more: bool,
 }
 
 #[derive(Serialize)]
@@ -231,6 +232,14 @@ struct ChatHistoryMessage {
     text: String,
     from: &'static str,
     ts: u64,
+    ts_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ChatHistoryQuery {
+    before_ts_ms: Option<u64>,
+    before_id: Option<u64>,
+    limit: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -436,9 +445,8 @@ impl AppState {
         let conversation_id = format!("{lo}:{hi}");
         let lock = self.chat_history_lock(&conversation_id).await;
         let _conversation_guard = lock.lock().await;
-        expire_stale_chat_file(&self.chat_history_dir, &conversation_id).await?;
-        let existing = read_chat_history_file(&chat_file_path(&self.chat_history_dir, &conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?).await?
-            .into_iter().find(|message| message.sender_id == sender.id && message.client_id.as_deref() == Some(client_id));
+        let history_path = chat_file_path(&self.chat_history_dir, &conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
+        let existing = find_chat_message_by_client_id(&history_path, sender.id, client_id).await?;
         let is_new = existing.is_none();
         let message = existing.unwrap_or_else(|| StoredChatMessage {
             id: message_id,
@@ -490,7 +498,6 @@ impl MongoStore {
         for (collection, name) in [
             ("sessions", "sessions_expiry_ttl"),
             ("signup_limits", "signup_limits_expiry_ttl"),
-            ("chat_history", "chat_history_expiry_ttl"),
             ("admin_sessions", "admin_sessions_expiry_ttl"),
         ] {
             self.database.run_command(doc! {
@@ -499,16 +506,35 @@ impl MongoStore {
             }).await?;
         }
         self.database.run_command(doc! {
+            "createIndexes": "chat_history",
+            "indexes": [{ "key": { "participants": 1, "last_activity_at": -1 }, "name": "chat_participants_activity" }]
+        }).await?;
+        let mut indexes = self.chat_history.list_indexes().await?;
+        let mut has_chat_history_ttl = false;
+        while let Some(index) = indexes.try_next().await? {
+            if index.options.as_ref().and_then(|options| options.name.as_deref()) == Some("chat_history_expiry_ttl") {
+                has_chat_history_ttl = true;
+                break;
+            }
+        }
+        drop(indexes);
+        if has_chat_history_ttl {
+            self.database.run_command(doc! {
+                "dropIndexes": "chat_history",
+                "index": "chat_history_expiry_ttl",
+            }).await?;
+        }
+        self.chat_history.update_many(
+            doc! { "expires_at": { "$exists": true } },
+            doc! { "$unset": { "expires_at": "" } },
+        ).await?;
+        self.database.run_command(doc! {
             "createIndexes": "sessions",
             "indexes": [{ "key": { "profile.username": 1 }, "name": "sessions_username_unique", "unique": true }]
         }).await?;
         self.database.run_command(doc! {
             "createIndexes": "sessions",
             "indexes": [{ "key": { "google_sub": 1 }, "name": "sessions_google_sub_unique", "unique": true, "sparse": true }]
-        }).await?;
-        self.database.run_command(doc! {
-            "createIndexes": "chat_history",
-            "indexes": [{ "key": { "participants": 1, "last_activity_at": -1 }, "name": "chat_participants_activity" }]
         }).await?;
         self.database.run_command(doc! {
             "createIndexes": "moderation_reports",
@@ -640,9 +666,7 @@ impl MongoStore {
             mongodb::bson::to_bson(if sender.id == hi { sender } else { recipient }).map_err(|error| error.to_string())?,
         ];
         let now = DateTime::now();
-        let expires_at = DateTime::from_millis(now.timestamp_millis().saturating_add(24 * 60 * 60 * 1000));
         let mut fields = doc! {
-            "expires_at": expires_at,
             "last_activity_at": now,
             "last_message_at": now,
             "last_message_id": message_id as i64,
@@ -665,12 +689,6 @@ impl MongoStore {
         while let Some(chat) = cursor.try_next().await.map_err(|error| error.to_string())? {
             let Some(conversation_id) = chat.get_str("_id").ok().map(str::to_string) else { continue };
             let Some(messages) = chat.get_array("messages").ok() else { continue };
-            let expired = chat.get_datetime("expires_at").is_ok_and(|expiry| expiry.timestamp_millis() <= unix_now_millis());
-            if expired {
-                if let Some(path) = chat_file_path(history_dir, &conversation_id) { let _ = tokio::fs::remove_file(path).await; }
-                self.chat_history.delete_one(doc! { "_id": conversation_id }).await.map_err(|error| error.to_string())?;
-                continue;
-            }
             let mut stored = messages.iter().filter_map(|value| {
                 let message = value.as_document()?;
                 Some(StoredChatMessage {
@@ -681,8 +699,13 @@ impl MongoStore {
                     client_id: None,
                 })
             }).collect::<Vec<_>>();
-            if stored.len() > 200 { let excess = stored.len() - 200; stored.drain(..excess); }
-            write_chat_history_file(history_dir, &conversation_id, &stored).await?;
+            let path = chat_file_path(history_dir, &conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
+            let mut existing = read_chat_history_file(&path).await?;
+            let existing_ids = existing.iter().map(|message| message.id).collect::<HashSet<_>>();
+            stored.retain(|message| !existing_ids.contains(&message.id));
+            existing.append(&mut stored);
+            existing.sort_by_key(|message| (message.created_at_ms, message.id));
+            write_chat_history_file(history_dir, &conversation_id, &existing).await?;
             self.chat_history.update_one(doc! { "_id": conversation_id }, doc! {
                 "$unset": { "messages": "" },
                 "$set": { "history_storage": "file" },
@@ -709,6 +732,22 @@ async fn read_chat_history_file(path: &PathBuf) -> Result<Vec<StoredChatMessage>
     Ok(contents.lines().filter_map(|line| serde_json::from_str::<StoredChatMessage>(line).ok()).collect())
 }
 
+async fn find_chat_message_by_client_id(path: &PathBuf, sender_id: UserId, client_id: &str) -> Result<Option<StoredChatMessage>, String> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines = tokio::io::BufReader::new(file).lines();
+    while let Some(line) = lines.next_line().await.map_err(|error| error.to_string())? {
+        let Ok(message) = serde_json::from_str::<StoredChatMessage>(&line) else { continue };
+        if message.sender_id == sender_id && message.client_id.as_deref() == Some(client_id) {
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
+}
+
 async fn write_chat_history_file(history_dir: &PathBuf, conversation_id: &str, messages: &[StoredChatMessage]) -> Result<(), String> {
     let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
     tokio::fs::create_dir_all(history_dir).await.map_err(|error| error.to_string())?;
@@ -730,19 +769,11 @@ async fn write_chat_history_file(history_dir: &PathBuf, conversation_id: &str, m
 async fn append_chat_message(history_dir: &PathBuf, conversation_id: &str, message: &StoredChatMessage) -> Result<(), String> {
     let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
     tokio::fs::create_dir_all(history_dir).await.map_err(|error| error.to_string())?;
-    let mut messages = read_chat_history_file(&path).await?;
-    if messages.len() < 200 {
-        let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await.map_err(|error| error.to_string())?;
-        let mut encoded = serde_json::to_vec(message).map_err(|error| error.to_string())?;
-        encoded.push(b'\n');
-        file.write_all(&encoded).await.map_err(|error| error.to_string())?;
-        file.flush().await.map_err(|error| error.to_string())?;
-    } else {
-        messages.push(message.clone());
-        let excess = messages.len() - 200;
-        messages.drain(..excess);
-        write_chat_history_file(history_dir, conversation_id, &messages).await?;
-    }
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await.map_err(|error| error.to_string())?;
+    let mut encoded = serde_json::to_vec(message).map_err(|error| error.to_string())?;
+    encoded.push(b'\n');
+    file.write_all(&encoded).await.map_err(|error| error.to_string())?;
+    file.flush().await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -754,47 +785,40 @@ async fn remove_chat_message(history_dir: &PathBuf, conversation_id: &str, messa
     else { let _ = write_chat_history_file(history_dir, conversation_id, &messages).await; }
 }
 
-async fn expire_stale_chat_file(history_dir: &PathBuf, conversation_id: &str) -> Result<(), String> {
-    let path = chat_file_path(history_dir, conversation_id).ok_or_else(|| "invalid conversation file key".to_string())?;
-    let messages = read_chat_history_file(&path).await?;
-    let stale = messages.last().map_or(false, |message| {
-        (unix_now_millis().max(0) as u64).saturating_sub(message.created_at_ms) >= 24 * 60 * 60 * 1000
-    });
-    if stale {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error.to_string()),
-        }
+fn page_chat_history(
+    mut messages: Vec<StoredChatMessage>,
+    before: Option<(u64, u64)>,
+    limit: usize,
+) -> (Vec<StoredChatMessage>, bool) {
+    messages.sort_by_key(|message| (message.created_at_ms, message.id));
+    if let Some(cursor) = before {
+        messages.retain(|message| (message.created_at_ms, message.id) < cursor);
     }
-    Ok(())
+    let has_more = messages.len() > limit;
+    let first_index = messages.len().saturating_sub(limit);
+    (messages.into_iter().skip(first_index).collect(), has_more)
 }
 
-async fn cleanup_chat_history_files(history_dir: &PathBuf, locks: Option<&Mutex<HashMap<String, Arc<Mutex<()>>>>>) -> Result<(), String> {
-    let mut entries = tokio::fs::read_dir(history_dir).await.map_err(|error| error.to_string())?;
-    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
-        if entry.path().extension().map_or(true, |extension| extension != "jsonl") { continue; }
-        let filename = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = filename.strip_suffix(".jsonl") else { continue };
-        let Some((left, right)) = stem.split_once('_') else { continue };
-        if left.parse::<u64>().is_err() || right.parse::<u64>().is_err() { continue; }
-        let conversation_id = format!("{left}:{right}");
-        let lock = if let Some(locks) = locks {
-            let mut lock_map = locks.lock().await;
-            lock_map.retain(|_, lock| Arc::strong_count(lock) > 1);
-            Some(lock_map.entry(conversation_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone())
-        } else { None };
-        let _history_guard = match lock.as_ref() { Some(lock) => Some(lock.lock().await), None => None };
-        let path = entry.path();
-        let messages = read_chat_history_file(&path).await?;
-        let stale = messages.last().map_or(true, |message| {
-            (unix_now_millis().max(0) as u64).saturating_sub(message.created_at_ms) >= 24 * 60 * 60 * 1000
-        });
-        if stale {
-            tokio::fs::remove_file(&path).await.map_err(|error| error.to_string())?;
+async fn read_chat_history_page(path: &PathBuf, before: Option<(u64, u64)>, limit: usize) -> Result<(Vec<StoredChatMessage>, bool), String> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines = tokio::io::BufReader::new(file).lines();
+    let mut candidates = Vec::with_capacity(limit.saturating_add(1));
+    while let Some(line) = lines.next_line().await.map_err(|error| error.to_string())? {
+        let Ok(message) = serde_json::from_str::<StoredChatMessage>(&line) else { continue };
+        let key = (message.created_at_ms, message.id);
+        if before.is_some_and(|cursor| key >= cursor) { continue; }
+        candidates.push(message);
+        if candidates.len() > limit.saturating_add(1) {
+            if let Some((oldest_index, _)) = candidates.iter().enumerate().min_by_key(|(_, message)| (message.created_at_ms, message.id)) {
+                candidates.remove(oldest_index);
+            }
         }
     }
-    Ok(())
+    Ok(page_chat_history(candidates, None, limit))
 }
 
 async fn cleanup_profile_avatars(mongo: &MongoStore, avatar_dir: &PathBuf) -> Result<(), String> {
@@ -916,10 +940,6 @@ async fn main() {
         eprintln!("failed to migrate chat messages from MongoDB to file storage: {error}");
         std::process::exit(1);
     }
-    if let Err(error) = cleanup_chat_history_files(&chat_history_dir, None).await {
-        eprintln!("failed to clean expired chat-history files: {error}");
-        std::process::exit(1);
-    }
     let restricted_ips = match load_restricted_ips(&reports_path).await {
         Ok(restricted_ips) => restricted_ips,
         Err(error) => {
@@ -947,15 +967,6 @@ async fn main() {
     if state.ip_encryption_key.is_none() {
         eprintln!("warning: ADMIN_IP_ENCRYPTION_KEY is unset or invalid; CRM IP reveal is disabled and session IPs will not be stored in reversible form");
     }
-    let cleanup_dir = chat_history_dir.clone();
-    let cleanup_locks = state.chat_history_locks.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            if let Err(error) = cleanup_chat_history_files(&cleanup_dir, Some(cleanup_locks.as_ref())).await { eprintln!("chat-history cleanup failed: {error}"); }
-        }
-    });
     let avatar_cleanup_dir = state.profile_avatar_dir.clone();
     let avatar_cleanup_mongo = mongo.clone();
     tokio::spawn(async move {
@@ -2198,8 +2209,7 @@ async fn list_inbox(State(state): State<AppState>, headers: HeaderMap) -> Result
     let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
     let mut cursor = mongo.chat_history.find(doc! {
         "participants": current.id as i64,
-        "expires_at": { "$gt": DateTime::now() },
-    }).sort(doc! { "last_activity_at": -1 }).limit(50).await.map_err(|_| ApiError::storage_unavailable())?;
+    }).sort(doc! { "last_activity_at": -1 }).await.map_err(|_| ApiError::storage_unavailable())?;
     while let Some(chat) = cursor.try_next().await.map_err(|_| ApiError::storage_unavailable())? {
         let Some(profiles) = chat.get_array("profiles").ok() else { continue };
         let last_sender_id = chat.get_i64("last_sender_id").ok()
@@ -2238,7 +2248,6 @@ async fn mark_chat_read(
     let filter = doc! {
         "_id": &conversation_id,
         "participants": current.id as i64,
-        "expires_at": { "$gt": DateTime::now() },
     };
     if mongo.chat_history.find_one(filter.clone()).await.map_err(|_| ApiError::storage_unavailable())?.is_none() {
         return Ok(StatusCode::NO_CONTENT);
@@ -2256,12 +2265,13 @@ async fn list_chat_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(peer_id): Path<UserId>,
+    Query(query): Query<ChatHistoryQuery>,
 ) -> Result<Json<ChatHistoryResponse>, ApiError> {
     let current = authenticated_profile(&headers, &state).await?;
     if peer_id == current.id { return Err(ApiError::bad_request("invalid_target", "You cannot open a chat with yourself.")); }
     let guard = state.inner.lock().await;
     if guard.blocks.contains(&(current.id, peer_id)) || guard.blocks.contains(&(peer_id, current.id)) {
-        return Ok(Json(ChatHistoryResponse { messages: Vec::new() }));
+        return Ok(Json(ChatHistoryResponse { messages: Vec::new(), has_more: false }));
     }
     drop(guard);
     let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
@@ -2271,24 +2281,27 @@ async fn list_chat_messages(
     let Some(_chat) = mongo.chat_history.find_one(doc! {
         "_id": &conversation_id,
         "participants": current.id as i64,
-        "expires_at": { "$gt": DateTime::now() },
     }).await.map_err(|_| ApiError::storage_unavailable())? else {
-        let history_lock = state.chat_history_lock(&conversation_id).await;
-        let _history_guard = history_lock.lock().await;
-        if let Some(path) = chat_file_path(&state.chat_history_dir, &conversation_id) { let _ = tokio::fs::remove_file(path).await; }
-        return Ok(Json(ChatHistoryResponse { messages: Vec::new() }));
+        return Ok(Json(ChatHistoryResponse { messages: Vec::new(), has_more: false }));
     };
     let history_lock = state.chat_history_lock(&conversation_id).await;
     let _history_guard = history_lock.lock().await;
     let path = chat_file_path(&state.chat_history_dir, &conversation_id).ok_or_else(ApiError::storage_unavailable)?;
-    let stored_messages = read_chat_history_file(&path).await.map_err(|_| ApiError::storage_unavailable())?;
-    let messages = stored_messages.into_iter().map(|message| ChatHistoryMessage {
+    let before = match (query.before_ts_ms, query.before_id) {
+        (Some(ts_ms), Some(id)) => Some((ts_ms, id)),
+        (None, None) => None,
+        _ => return Err(ApiError::bad_request("invalid_cursor", "Both history cursor values are required.")),
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let (page, has_more) = read_chat_history_page(&path, before, limit).await.map_err(|_| ApiError::storage_unavailable())?;
+    let messages = page.into_iter().map(|message| ChatHistoryMessage {
         id: message.id,
         text: message.text,
         from: if message.sender_id == current.id { "me" } else { "them" },
         ts: message.created_at_ms / 1000,
+        ts_ms: message.created_at_ms,
     }).collect();
-    Ok(Json(ChatHistoryResponse { messages }))
+    Ok(Json(ChatHistoryResponse { messages, has_more }))
 }
 
 async fn create_report(
@@ -2938,7 +2951,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_rate_limit, immutable_username, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEvent};
+    use super::{append_chat_message, consume_rate_limit, immutable_username, page_chat_history, read_chat_history_file, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEvent, StoredChatMessage};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -3002,5 +3015,44 @@ mod tests {
     fn websocket_messages_carry_their_recipient_without_a_peer_pair() {
         let message: ClientEvent = serde_json::from_str(r#"{"type":"message","target_user_id":77,"text":"hello","client_id":"message-1"}"#).unwrap();
         assert!(matches!(message, ClientEvent::Message { target_user_id: 77, text, client_id } if text == "hello" && client_id == "message-1"));
+    }
+
+    #[test]
+    fn chat_history_pages_keep_stable_cursors_and_report_older_messages() {
+        let messages = (0..5).map(|id| StoredChatMessage {
+            id,
+            sender_id: 1,
+            text: format!("message-{id}"),
+            created_at_ms: id / 2,
+            client_id: None,
+        }).collect();
+        let (latest, has_more) = page_chat_history(messages.clone(), None, 2);
+        assert_eq!(latest.iter().map(|message| message.id).collect::<Vec<_>>(), vec![3, 4]);
+        assert!(has_more);
+        let cursor = (latest[0].created_at_ms, latest[0].id);
+        let (older, has_more) = page_chat_history(messages, Some(cursor), 2);
+        assert_eq!(older.iter().map(|message| message.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(has_more);
+    }
+
+    #[tokio::test]
+    async fn chat_history_files_keep_messages_beyond_200() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let history_dir = std::env::temp_dir().join(format!("strangerchat-history-{}-{unique}", std::process::id()));
+        for id in 0..205 {
+            append_chat_message(&history_dir, "1:2", &StoredChatMessage {
+                id,
+                sender_id: 1,
+                text: format!("message-{id}"),
+                created_at_ms: id,
+                client_id: Some(format!("client-{id}")),
+            }).await.unwrap();
+        }
+        let path = history_dir.join("1_2.jsonl");
+        let messages = read_chat_history_file(&path).await.unwrap();
+        assert_eq!(messages.len(), 205);
+        assert_eq!(messages.first().map(|message| message.id), Some(0));
+        assert_eq!(messages.last().map(|message| message.id), Some(204));
+        tokio::fs::remove_dir_all(history_dir).await.unwrap();
     }
 }
