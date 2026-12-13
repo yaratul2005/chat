@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import emojiFlags from 'emoji-flags';
-import { House, LifeBuoy, Menu, MessageCircle, Settings2, UserRound } from 'lucide-react';
+import { House, LifeBuoy, Menu, MessageCircle, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
 
 const EmojiPicker = lazy(() => import('emoji-picker-react'));
@@ -77,6 +77,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
     chat: <><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5 8 8 0 0 1-3.7-.9L4 20l1.4-4.1A7.5 7.5 0 1 1 20 11.5Z"/><path d="M8.5 11.5h.01M12.5 11.5h.01M16.5 11.5h.01"/></>,
     people: <><path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M20 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></>,
     home: <><path d="m3 10 9-7 9 7"/><path d="M5 9v11h14V9M9 20v-6h6v6"/></>,
+    mail: <><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></>,
     user: <><circle cx="12" cy="8" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/></>,
     settings: <><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.6a8 8 0 0 1-1.4.8l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.4-.8l-1.7.6-1.4-2.4 1.4-1.1a7 7 0 0 1 0-1.7l-1.4-1.1 1.4-2.4 1.7.6a8 8 0 0 1 1.4-.8l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.4.8l1.7-.6 1.4 2.4-1.4 1.1a7 7 0 0 1 0 1.7Z" transform="translate(-1 -1) scale(1.08)"/></>,
     support: <><circle cx="12" cy="12" r="9"/><path d="M4.9 4.9 9 9m11-4.1L15 9m-6 6-4.1 4.1M15 15l4.1 4.1"/><circle cx="12" cy="12" r="3"/></>,
@@ -1000,9 +1001,9 @@ export function App() {
       <nav className={`mobile-bottom-nav mobile-dock-view${filterInbox ? ' mobile-bottom-nav-inbox' : ''}${mobileComposerMode ? ' mobile-dock-view-hidden' : ''}`} aria-label="Mobile navigation" aria-hidden={mobileComposerMode} inert={mobileComposerMode}>
         <svg className="mobile-nav-surface" viewBox="0 0 360 64" preserveAspectRatio="none" aria-hidden="true"><path d="M32 0h98c21 0 23 25 50 25s29-25 50-25h98a32 32 0 0 1 32 32v0a32 32 0 0 1-32 32H32A32 32 0 0 1 0 32v0A32 32 0 0 1 32 0Z" /></svg>
         <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Profile"><UserRound size={20} strokeWidth={1.8} aria-hidden="true" /></button>
-        <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); setMobileDockMode('navigation'); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}</button>
+        <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); setMobileDockMode('navigation'); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><Icon name="mail" size={20} />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}</button>
         <span className="mobile-nav-spacer" aria-hidden="true" />
-        <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Settings: switch to light theme' : 'Settings: switch to dark theme'}><Settings2 size={20} strokeWidth={1.8} aria-hidden="true" /></button>
+        <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'moon' : 'sun'} size={20} /></button>
         {mobileChatOpen && directChatOpen
           ? <button className="mobile-nav-item mobile-nav-return" onClick={() => setMobileDockMode('compose')} aria-label="Return to chat composer"><MessageCircle size={20} strokeWidth={1.8} aria-hidden="true" /></button>
           : <a className="mobile-nav-item mobile-nav-support" href="/contact" aria-label="Support"><LifeBuoy size={20} strokeWidth={1.8} aria-hidden="true" /></a>}
