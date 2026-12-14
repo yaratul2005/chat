@@ -1,6 +1,6 @@
 (() => {
   const containerId = 'GTM-5N5M39JN';
-  const metaPixelId = '1002283535911241';
+  const metaPixelId = '29571426189184251';
   const consentKey = 'sc-marketing-consent';
   const isAppRoute = /^\/(chat|admin|profile)(\/|$)/.test(window.location.pathname);
   const consent = () => { try { return window.localStorage.getItem(consentKey); } catch { return null; } };

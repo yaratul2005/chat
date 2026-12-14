@@ -17,7 +17,7 @@ The browser Pixel and server CAPI send `GuestSessionCreated` with the same rando
 Create a Meta dataset/Pixel and a Conversions API access token in Meta Events Manager. Pixel ID is public configuration; the access token is secret. In an elevated PowerShell window, set these machine variables (replace the placeholders locally; do not paste the token into chat or source control):
 
 ```powershell
-[Environment]::SetEnvironmentVariable('META_PIXEL_ID', '1002283535911241', 'Machine')
+[Environment]::SetEnvironmentVariable('META_PIXEL_ID', '29571426189184251', 'Machine')
 [Environment]::SetEnvironmentVariable('META_CAPI_ACCESS_TOKEN', '<your Conversions API access token>', 'Machine')
 [Environment]::SetEnvironmentVariable('META_GRAPH_API_VERSION', 'v25.0', 'Machine')
 ```
@@ -39,7 +39,7 @@ The backend sends only `GuestSessionCreated`, its timestamp, the random deduplic
 ## Deployment checklist
 
 - Verify the domain in Meta Business settings and check the destination and ad category are eligible before launching ads.
-- In Meta Events Manager, confirm the Pixel ID `1002283535911241` in the site loader is identical to `META_PIXEL_ID` on the backend.
+- In Meta Events Manager, confirm the Pixel ID `29571426189184251` in the site loader is identical to `META_PIXEL_ID` on the backend.
 - Check the browser Pixel request and CAPI event in Test Events, then confirm deduplication and remove the test code.
 - Confirm the live IIS CSP includes `connect.facebook.net` and `www.facebook.com`, as in `frontend/public/web.config`.
 - Rebuild the frontend and backend, publish `frontend/dist`, and restart the backend after setting machine variables.
