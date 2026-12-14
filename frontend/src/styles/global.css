@@ -289,9 +289,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .gender-options label.gender-selected { color: var(--text); background: var(--surface); }
 .gender-options input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .gender-options label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-.age-consent { display: flex; align-items: flex-start; gap: 9px; margin: 16px 0 19px; color: var(--muted); font-size: 10px; line-height: 1.6; cursor: pointer; }
-.age-consent input { width: 16px; height: 16px; flex: 0 0 16px; margin: 1px 0 0; accent-color: var(--action); }
-.age-consent a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.age-terms-note { margin: 16px 0 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.age-terms-note a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .primary-button, .secondary-button { min-height: 46px; display: inline-flex; align-items: center; justify-content: center; gap: 12px; padding: 0 17px; border: 1px solid var(--action); border-radius: var(--radius-full); color: var(--on-action); background: var(--action); font-size: 12px; font-weight: 650; cursor: pointer; transition: opacity var(--fast), transform var(--fast); }
 .primary-button:hover, .secondary-button:hover { transform: translateY(-1px); }
 .profile-modal form > .primary-button { width: 100%; justify-content: space-between; padding: 0 18px; }
