@@ -35,6 +35,36 @@
   object-position: center 38%;
 }
 
+.trustpilot-float {
+  position: absolute;
+  z-index: 2;
+  right: clamp(22px, 5vw, 72px);
+  bottom: 42px;
+  width: min(300px, 40%);
+  height: 52px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  animation: trustpilot-soft-float 5s ease-in-out infinite;
+}
+
+.trustpilot-float .trustpilot-widget,
+.trustpilot-float iframe {
+  width: 100% !important;
+  height: 52px !important;
+}
+
+@keyframes trustpilot-soft-float {
+  0%, 100% { translate: 0 0; }
+  50% { translate: 0 -5px; }
+}
+
+.trustpilot-float:hover,
+.trustpilot-float:focus-within {
+  animation-play-state: paused;
+}
+
 :root[data-theme="dark"] .hero-portrait {
   opacity: .52;
   mix-blend-mode: screen;
@@ -72,6 +102,12 @@
     opacity: .13;
   }
 
+  .trustpilot-float {
+    right: 24px;
+    bottom: 24px;
+    width: min(300px, 56%);
+  }
+
   :root[data-theme="dark"] .hero-portrait {
     opacity: .44;
   }
@@ -86,6 +122,12 @@
     right: -28%;
     width: 110%;
     opacity: .1;
+  }
+
+  .trustpilot-float {
+    right: 18px;
+    bottom: 18px;
+    width: min(270px, 74%);
   }
 
   :root[data-theme="dark"] .hero-portrait {
