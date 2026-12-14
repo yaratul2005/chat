@@ -1,8 +1,33 @@
 (() => {
   const containerId = 'GTM-5N5M39JN';
+  const metaPixelId = '1002283535911241';
   const consentKey = 'sc-marketing-consent';
   const isAppRoute = /^\/(chat|admin|profile)(\/|$)/.test(window.location.pathname);
   const consent = () => { try { return window.localStorage.getItem(consentKey); } catch { return null; } };
+
+  function loadMetaPixel() {
+    if (window.fbq) return;
+    const fbq = window.fbq = function () {
+      if (fbq.callMethod) fbq.callMethod.apply(fbq, arguments);
+      else fbq.queue.push(arguments);
+    };
+    if (!window._fbq) window._fbq = fbq;
+    fbq.push = fbq;
+    fbq.loaded = true;
+    fbq.version = '2.0';
+    fbq.queue = [];
+    const script = document.createElement('script');
+    script.async = true;
+    script.src = 'https://connect.facebook.net/en_US/fbevents.js';
+    document.head.appendChild(script);
+    fbq('init', metaPixelId);
+    if (!isAppRoute) fbq('track', 'PageView');
+  }
+
+  function loadMeasurement() {
+    loadMetaPixel();
+    loadTagManager();
+  }
 
   function loadTagManager() {
     if (window.__strangerChatGtmLoaded) return;
@@ -13,7 +38,6 @@
     script.async = true;
     script.src = `https://www.googletagmanager.com/gtm.js?id=${encodeURIComponent(containerId)}`;
     document.head.appendChild(script);
-    window.dataLayer.push({ event: 'sc_meta_pixel_ready' });
     if (!isAppRoute) window.dataLayer.push({ event: 'sc_public_page_view', page_path: window.location.pathname });
   }
 
@@ -44,7 +68,7 @@
     backdrop.querySelector('.sc-consent-accept').addEventListener('click', () => {
       try { window.localStorage.setItem(consentKey, 'accepted'); } catch {}
       backdrop.remove();
-      loadTagManager();
+      loadMeasurement();
     });
     backdrop.querySelector('.sc-consent-reject').addEventListener('click', () => {
       try { window.localStorage.setItem(consentKey, 'rejected'); } catch {}
@@ -56,7 +80,7 @@
   }
 
   function initialize() {
-    if (consent() === 'accepted') loadTagManager();
+    if (consent() === 'accepted') loadMeasurement();
     else if (consent() !== 'rejected' && !isAppRoute) showConsent();
     addSettingsLink();
   }

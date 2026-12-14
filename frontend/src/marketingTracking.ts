@@ -3,6 +3,7 @@ const MARKETING_CONSENT_KEY = 'sc-marketing-consent';
 declare global {
   interface Window {
     dataLayer?: Array<Record<string, unknown>>;
+    fbq?: (...args: unknown[]) => void;
   }
 }
 
@@ -22,6 +23,7 @@ export function trackGuestSessionCreated(eventId: string | undefined): void {
   } catch {
     return;
   }
+  window.fbq?.('trackCustom', 'GuestSessionCreated', {}, { eventID: eventId });
   window.dataLayer = window.dataLayer || [];
-  window.dataLayer.push({ event: 'sc_guest_session_created', event_id: eventId });
+  window.dataLayer.push({ event: 'sc_guest_session_created' });
 }
