@@ -35,38 +35,47 @@
   object-position: center 38%;
 }
 
-.trustpilot-float {
-  position: absolute;
-  z-index: 2;
-  right: clamp(32px, 7vw, 100px);
-  bottom: 30%;
-  width: min(350px, 42%);
-  height: 64px;
-  display: flex;
-  align-items: center;
+.trustpilot-footer {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  width: min(300px, 100%);
+  justify-self: end;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, .88);
-  border-radius: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
   background: #fff;
-  box-shadow: 0 16px 42px rgba(0, 0, 0, .24);
-  transition: transform 180ms ease, box-shadow 180ms ease;
 }
 
-.trustpilot-float .trustpilot-widget,
-.trustpilot-float iframe {
+.trustpilot-footer .trustpilot-widget,
+.trustpilot-footer iframe {
   width: 100% !important;
   height: 52px !important;
-}
-
-.trustpilot-float:hover,
-.trustpilot-float:focus-within {
-  transform: translateY(-2px);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, .3);
 }
 
 :root[data-theme="dark"] .hero-portrait {
   opacity: .52;
   mix-blend-mode: screen;
+}
+
+.site-footer {
+  grid-template-columns: auto minmax(0, 1fr) minmax(220px, 300px);
+  row-gap: 10px;
+}
+
+.site-footer > p {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.site-footer nav {
+  grid-column: 2;
+  grid-row: 2;
+  flex-wrap: wrap;
+}
+
+.site-footer > small {
+  grid-column: 2 / 4;
+  grid-row: 3;
 }
 
 .site-header .brand-mark,
@@ -103,16 +112,32 @@
     opacity: .13;
   }
 
-  .trustpilot-float {
-    position: relative;
-    right: auto;
-    bottom: auto;
-    align-self: flex-start;
-    width: min(320px, 100%);
-    margin-top: 18px;
+  .hero-actions .text-cta { display: none; }
+
+  .site-footer {
+    grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .hero-actions .text-cta { display: none; }
+  .site-footer > p {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .site-footer nav {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+
+  .trustpilot-footer {
+    grid-column: 1 / -1;
+    grid-row: 4;
+    justify-self: start;
+  }
+
+  .site-footer > small {
+    grid-column: 1 / -1;
+    grid-row: 5;
+  }
 
   :root[data-theme="dark"] .hero-portrait {
     opacity: .44;
@@ -128,11 +153,6 @@
     right: -28%;
     width: 110%;
     opacity: .1;
-  }
-
-  .trustpilot-float {
-    width: min(290px, 100%);
-    margin-top: 16px;
   }
 
   :root[data-theme="dark"] .hero-portrait {
