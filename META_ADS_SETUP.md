@@ -34,7 +34,7 @@ Create one consented guest session, verify both browser and server copies appear
 [Environment]::SetEnvironmentVariable('META_CAPI_TEST_EVENT_CODE', $null, 'Machine')
 ```
 
-The backend sends only `GuestSessionCreated`, its timestamp, the random deduplication ID, the fixed `/chat` source URL, and the browser user-agent required for website events. It deliberately does not send an IP address, email, profile data, or chat data. CAPI failure is logged without blocking guest session creation.
+The backend sends `GuestSessionCreated`, its timestamp, the random deduplication ID, the fixed `/chat` source URL, browser user-agent, and the consented `_fbp`/`_fbc` browser identifiers when present. Meta rejects server events with only a user-agent, so the backend skips sending if neither browser identifier cookie is available. It deliberately does not send an IP address, email, profile data, or chat data. CAPI failure is logged without blocking guest session creation.
 
 ## Deployment checklist
 

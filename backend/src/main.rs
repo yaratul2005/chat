@@ -1699,13 +1699,19 @@ async fn create_session(
         input.meta_event_id.as_deref().filter(|event_id| valid_meta_event_id(event_id)).map(str::to_owned),
     ) {
         if let Some(user_agent) = headers.get("user-agent").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()).map(str::to_owned) {
-            let http_client = state.http_client.clone();
-            let api_version = state.meta_graph_api_version.clone();
-            let test_event_code = state.meta_capi_test_event_code.clone();
-            let event_source_url = format!("{}/chat", state.public_origin);
-            tokio::spawn(async move {
-                send_meta_guest_session_event(http_client, api_version, pixel_id, access_token, event_id, event_source_url, user_agent, test_event_code).await;
-            });
+            let fbp = cookie_value(&headers, "_fbp").filter(|value| valid_meta_cookie_id(value));
+            let fbc = cookie_value(&headers, "_fbc").filter(|value| valid_meta_cookie_id(value));
+            if fbp.is_some() || fbc.is_some() {
+                let http_client = state.http_client.clone();
+                let api_version = state.meta_graph_api_version.clone();
+                let test_event_code = state.meta_capi_test_event_code.clone();
+                let event_source_url = format!("{}/chat", state.public_origin);
+                tokio::spawn(async move {
+                    send_meta_guest_session_event(http_client, api_version, pixel_id, access_token, event_id, event_source_url, user_agent, fbp, fbc, test_event_code).await;
+                });
+            } else {
+                eprintln!("Meta Conversions API event skipped: no Meta Pixel browser identifier cookie was present");
+            }
         }
     }
     Ok(response)
@@ -1713,6 +1719,10 @@ async fn create_session(
 
 fn valid_meta_event_id(event_id: &str) -> bool {
     (16..=64).contains(&event_id.len()) && event_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn valid_meta_cookie_id(value: &str) -> bool {
+    (8..=512).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 async fn send_meta_guest_session_event(
@@ -1723,8 +1733,14 @@ async fn send_meta_guest_session_event(
     event_id: String,
     event_source_url: String,
     client_user_agent: String,
+    fbp: Option<String>,
+    fbc: Option<String>,
     test_event_code: Option<String>,
 ) {
+    let mut user_data = serde_json::Map::new();
+    user_data.insert("client_user_agent".to_string(), json!(client_user_agent));
+    if let Some(fbp) = fbp { user_data.insert("fbp".to_string(), json!(fbp)); }
+    if let Some(fbc) = fbc { user_data.insert("fbc".to_string(), json!(fbc)); }
     let mut event = json!({
         "data": [{
             "event_name": "GuestSessionCreated",
@@ -1732,7 +1748,7 @@ async fn send_meta_guest_session_event(
             "event_id": event_id,
             "action_source": "website",
             "event_source_url": event_source_url,
-            "user_data": { "client_user_agent": client_user_agent },
+            "user_data": user_data,
         }],
     });
     if let Some(test_event_code) = test_event_code {
