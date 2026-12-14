@@ -1,5 +1,5 @@
 (() => {
-  const containerId = 'GTM-TCW5KKZK';
+  const containerId = 'GTM-5N5M39JN';
   const consentKey = 'sc-marketing-consent';
   const isAppRoute = /^\/(chat|admin|profile)(\/|$)/.test(window.location.pathname);
   const consent = () => { try { return window.localStorage.getItem(consentKey); } catch { return null; } };

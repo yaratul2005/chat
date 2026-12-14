@@ -4,7 +4,7 @@ The code now gates Google Tag Manager behind the optional measurement choice. On
 
 ## Configure the GTM container
 
-Use the existing container `GTM-TCW5KKZK`. Add the Meta Pixel using a reviewed Meta Pixel tag template from GTM's template gallery; do not add a Custom HTML tag that requires relaxing the site's Content Security Policy.
+Use the container `GTM-5N5M39JN`. The site loads it only after a visitor allows optional measurement. Add the Meta Pixel using a reviewed Meta Pixel tag template from GTM's template gallery; do not add a Custom HTML tag that requires relaxing the site's Content Security Policy.
 
 1. Create a Data Layer Variable named `event_id`, with Data Layer Variable Name `event_id`.
 2. Create a Custom Event trigger named `SC Meta Ready` for `sc_meta_pixel_ready`. Use it only for the Pixel initialization/base tag. Do not send a PageView from this trigger.
