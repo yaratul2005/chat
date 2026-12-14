@@ -25,6 +25,23 @@ a, button, summary, .conversation-card, .step-card, .safety-section {
 .nav-cta, .primary-cta { border-radius: 999px; transition: transform 180ms cubic-bezier(.2,.75,.25,1), background 180ms ease, box-shadow 180ms ease; }
 .nav-cta:hover, .primary-cta:hover { transform: translateY(-2px); box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 20%, transparent); opacity: 1; }
 .nav-cta:active, .primary-cta:active { transform: scale(.975); box-shadow: none; }
+.site-header .nav-cta, .hero-actions .primary-cta {
+  border: 1px solid rgba(198, 174, 255, .62);
+  background: linear-gradient(135deg, #43208f 0%, #5d34c0 52%, #8051e8 100%);
+  color: #fff;
+  font-weight: 800;
+  letter-spacing: -.015em;
+  text-shadow: 0 1px 1px rgba(27, 12, 59, .32);
+  box-shadow: 0 6px 18px rgba(91, 52, 192, .32), inset 0 1px 0 rgba(255, 255, 255, .24);
+}
+.site-header .nav-cta:hover, .hero-actions .primary-cta:hover {
+  color: #fff;
+  box-shadow: 0 9px 26px rgba(111, 73, 220, .48), inset 0 1px 0 rgba(255, 255, 255, .3);
+}
+.site-header .nav-cta:focus-visible, .hero-actions .primary-cta:focus-visible {
+  outline: 3px solid #c6adff;
+  outline-offset: 3px;
+}
 .hero-copy { animation: soft-rise-in 440ms cubic-bezier(.2,.75,.25,1) both; }
 .conversation-card { border-radius: 26px; transition: transform 220ms cubic-bezier(.2,.75,.25,1), border-color 220ms ease, background 220ms ease; }
 .conversation-card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
