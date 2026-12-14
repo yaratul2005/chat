@@ -58,6 +58,10 @@ struct AppState {
     ip_encryption_key: Option<[u8; 32]>,
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
+    meta_pixel_id: Option<String>,
+    meta_capi_access_token: Option<String>,
+    meta_graph_api_version: String,
+    meta_capi_test_event_code: Option<String>,
     http_client: reqwest::Client,
 }
 
@@ -207,6 +211,8 @@ struct CreateSessionRequest {
     accepted_terms: bool,
     #[serde(default)]
     turnstile_token: String,
+    #[serde(default)]
+    meta_event_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -454,6 +460,14 @@ impl AppState {
             ip_encryption_key: std::env::var("ADMIN_IP_ENCRYPTION_KEY").ok().and_then(|value| decode_hex(&value)).and_then(|bytes| bytes.try_into().ok()),
             google_client_id: std::env::var("GOOGLE_CLIENT_ID").ok().filter(|value| !value.trim().is_empty()),
             google_client_secret: std::env::var("GOOGLE_CLIENT_SECRET").ok().filter(|value| !value.trim().is_empty()),
+            meta_pixel_id: std::env::var("META_PIXEL_ID").ok().filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())),
+            meta_capi_access_token: std::env::var("META_CAPI_ACCESS_TOKEN").ok().filter(|value| !value.trim().is_empty()),
+            meta_graph_api_version: std::env::var("META_GRAPH_API_VERSION").ok().filter(|value| {
+                let version = value.strip_prefix('v').unwrap_or(value);
+                let Some((major, minor)) = version.split_once('.') else { return false };
+                !major.is_empty() && !minor.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit()) && minor.bytes().all(|byte| byte.is_ascii_digit())
+            }).map(|value| format!("v{}", value.trim_start_matches('v'))).unwrap_or_else(|| "v25.0".to_string()),
+            meta_capi_test_event_code: std::env::var("META_CAPI_TEST_EVENT_CODE").ok().filter(|value| !value.trim().is_empty()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -969,6 +983,11 @@ async fn main() {
     let state = AppState::new(public_origin.clone(), allowed_origins, reports_path, chat_history_dir.clone(), trust_proxy_headers, restricted_ips, Some(mongo.clone()));
     if state.google_client_id.is_none() || state.google_client_secret.is_none() {
         eprintln!("Google profile verification is disabled until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured");
+    }
+    if state.meta_pixel_id.is_some() && state.meta_capi_access_token.is_some() {
+        eprintln!("Meta Conversions API is configured ({})", state.meta_graph_api_version);
+    } else {
+        eprintln!("Meta Conversions API is disabled until META_PIXEL_ID and META_CAPI_ACCESS_TOKEN are configured");
     }
     if let Err(error) = mongo.load_sessions(&state.inner).await {
         eprintln!("failed to restore active sessions from MongoDB: {error}");
@@ -1674,7 +1693,62 @@ async fn create_session(
         let browser_cookie = format!("sc_browser={browser_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000{secure}");
         response.headers_mut().append(SET_COOKIE, HeaderValue::from_str(&browser_cookie).map_err(|_| ApiError::storage_unavailable())?);
     }
+    if let (Some(pixel_id), Some(access_token), Some(event_id)) = (
+        state.meta_pixel_id.clone(),
+        state.meta_capi_access_token.clone(),
+        input.meta_event_id.as_deref().filter(|event_id| valid_meta_event_id(event_id)).map(str::to_owned),
+    ) {
+        if let Some(user_agent) = headers.get("user-agent").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()).map(str::to_owned) {
+            let http_client = state.http_client.clone();
+            let api_version = state.meta_graph_api_version.clone();
+            let test_event_code = state.meta_capi_test_event_code.clone();
+            let event_source_url = format!("{}/chat", state.public_origin);
+            tokio::spawn(async move {
+                send_meta_guest_session_event(http_client, api_version, pixel_id, access_token, event_id, event_source_url, user_agent, test_event_code).await;
+            });
+        }
+    }
     Ok(response)
+}
+
+fn valid_meta_event_id(event_id: &str) -> bool {
+    (16..=64).contains(&event_id.len()) && event_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+async fn send_meta_guest_session_event(
+    http_client: reqwest::Client,
+    api_version: String,
+    pixel_id: String,
+    access_token: String,
+    event_id: String,
+    event_source_url: String,
+    client_user_agent: String,
+    test_event_code: Option<String>,
+) {
+    let mut event = json!({
+        "data": [{
+            "event_name": "GuestSessionCreated",
+            "event_time": unix_now(),
+            "event_id": event_id,
+            "action_source": "website",
+            "event_source_url": event_source_url,
+            "user_data": { "client_user_agent": client_user_agent },
+        }],
+    });
+    if let Some(test_event_code) = test_event_code {
+        if let Some(object) = event.as_object_mut() { object.insert("test_event_code".to_string(), json!(test_event_code)); }
+    }
+    let url = format!("https://graph.facebook.com/{api_version}/{pixel_id}/events");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        http_client.post(url).query(&[("access_token", access_token)]).json(&event).send(),
+    ).await;
+    match result {
+        Ok(Ok(response)) if response.status().is_success() => {}
+        Ok(Ok(response)) => eprintln!("Meta Conversions API returned HTTP {}", response.status()),
+        Ok(Err(_)) => eprintln!("Meta Conversions API request failed"),
+        Err(_) => eprintln!("Meta Conversions API request timed out"),
+    }
 }
 
 async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
