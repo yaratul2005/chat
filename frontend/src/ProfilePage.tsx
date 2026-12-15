@@ -6,6 +6,17 @@ type Profile = { id: number; username: string; display_name?: string; age: numbe
 type ApiResult = { user?: Profile; username?: string; email?: string; google_linked?: boolean; authorization_url?: string; error?: { message?: string; code?: string } };
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
+function ProfileBackLink() {
+  return <a className="profile-back-link" href="/chat">
+    <span className="profile-back-link-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none">
+        <path d="M14.75 5.5 9.5 12l5.25 6.5M10 12h10.5" />
+      </svg>
+    </span>
+    <span>Back to chat</span>
+  </a>;
+}
+
 async function responseData<T = ApiResult>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) throw new Error(`Unexpected server response (HTTP ${response.status}).`);
@@ -220,7 +231,7 @@ function OwnProfilePage() {
   return <main className="profile-page">
     <header className="profile-page-header">
       <a className="profile-page-brand" href="/chat"><span className="profile-page-brand-mark">SC</span><strong>StrangerChat</strong></a>
-      <a className="profile-back-link" href="/chat"><span aria-hidden="true">←</span> Back to chat</a>
+      <ProfileBackLink />
     </header>
     <div className="profile-page-content">
       <div className="profile-page-heading"><span className="eyebrow">YOUR ACCOUNT</span><h1>Your profile</h1><p>Connect Google to share your public profile with signed-in users. Your email remains private.</p></div>
@@ -299,7 +310,7 @@ function PublicProfilePage({ userId }: { userId: string }) {
   return <main className="profile-page">
     <header className="profile-page-header">
       <a className="profile-page-brand" href="/chat"><span className="profile-page-brand-mark">SC</span><strong>StrangerChat</strong></a>
-      <a className="profile-back-link" href="/chat"><span aria-hidden="true">←</span> Back to chat</a>
+      <ProfileBackLink />
     </header>
     <div className="profile-page-content">
       <div className="profile-page-heading"><span className="eyebrow">COMMUNITY PROFILE</span><h1>About this person</h1><p>Profile details shared with the StrangerChat community.</p></div>
