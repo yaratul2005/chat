@@ -12,7 +12,7 @@ type Message = { id: number; text: string; from: 'me' | 'them'; time: string; ti
 type Person = {
   id: number; name: string; username: string; age: number; gender: Gender; country: string; countryCode: string; bio: string; relationship: string;
   avatarVersion: number; avatarId: number; googleVerified: boolean;
-  online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
+  online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; unread: number;
   messages: Message[];
 };
 type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; avatar_id?: number | null; google_verified?: boolean; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
@@ -38,7 +38,7 @@ function toPerson(profile: ServerProfile): Person {
   return {
     id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0, avatarId: resolveProfileAvatarId(profile.id, profile.avatar_id), googleVerified: profile.google_verified === true,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
-    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: profile.unread ? 1 : 0, messages: [],
+    online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], unread: profile.unread ? 1 : 0, messages: [],
   };
 }
 
@@ -146,22 +146,41 @@ function EmojiPickerControl({ dark, disabled, onSelect }: { dark: boolean; disab
 }
 
 function PersonRow({ person, active, onClick, showPreview = false }: { person: Person; active: boolean; onClick: () => void; showPreview?: boolean }) {
+  const [countryOpen, setCountryOpen] = useState(false);
   const latest = person.messages.at(-1);
   const countryFlag = countryFlagUrl(person.countryCode);
   const profileUrl = `/profile?user=${person.id}`;
+  const activateRow = () => {
+    setCountryOpen(false);
+    onClick();
+  };
   const openChatOnKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return;
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      onClick();
+      activateRow();
     }
   };
-  return <div className={`person-row${active ? ' selected' : ''}`} role="listitem" tabIndex={0} aria-current={active ? 'true' : undefined} onClick={onClick} onKeyDown={openChatOnKeyboard}>
+  return <div className={`person-row${active ? ' selected' : ''}`} role="listitem" tabIndex={0} aria-current={active ? 'true' : undefined} onClick={activateRow} onKeyDown={openChatOnKeyboard}>
     {person.googleVerified ? <a className="person-profile-avatar" href={profileUrl} aria-label={`View ${person.name}'s profile`} onClick={(event) => event.stopPropagation()}><Avatar person={person} /></a> : <Avatar person={person} />}
     <span className="person-copy"><span className="person-line"><strong>{person.googleVerified ? <a className="person-profile-name" href={profileUrl} onClick={(event) => event.stopPropagation()}>{person.name}</a> : person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <><span className="person-country" title={person.country}>{countryFlag && <img className="country-flag" src={countryFlag} alt="" aria-hidden="true" loading="lazy" decoding="async" />}{person.country}</span><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className={person.online ? 'presence-label is-online' : 'presence-label'}>{person.waiting ? 'Waiting' : person.online ? 'Online' : person.lastSeen}</span></>}</span>
+      <span className="person-subline">{showPreview && latest ? latest.text : <span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span>}</span>
+      <span className="sr-only">{person.waiting ? 'Waiting' : person.online ? 'Online' : 'Offline'}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label="Unread conversation">•</span>}
+    {countryFlag && <button
+      className={`person-country-toggle${countryOpen ? ' is-open' : ''}`}
+      type="button"
+      aria-label={`Country: ${person.country}`}
+      aria-expanded={countryOpen}
+      onClick={(event) => {
+        event.stopPropagation();
+        setCountryOpen((open) => !open);
+      }}
+    >
+      <img src={countryFlag} alt="" aria-hidden="true" loading="lazy" decoding="async" />
+      <span className="person-country-tooltip" role="tooltip">{person.country}</span>
+    </button>}
     {!showPreview && (person.bio || person.relationship || person.username !== person.name) && <span className="person-profile-meta">{[person.username !== person.name ? `@${person.username}` : '', person.relationship, person.bio].filter(Boolean).join(' · ')}</span>}
     {showPreview && <span className="row-time">{latest?.time}</span>}
   </div>;
@@ -472,7 +491,7 @@ export function App() {
   const directoryPeople = filterInbox ? people : onlinePeople;
   const selectedPerson = directoryPeople.find((person) => person.id === activeId) ?? directoryPeople[0] ?? {
     id: 0, name: 'StrangerChat', username: '', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', bio: '', relationship: '', online: false, busy: false, waiting: false,
-    avatarVersion: 0, avatarId: 0, googleVerified: false, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
+    avatarVersion: 0, avatarId: 0, googleVerified: false, color: 'slate', interests: [], unread: 0, messages: [],
   };
   const activePerson: Person = directChatOpen
     ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: (chatPeer ?? selectedPerson).online }
@@ -636,7 +655,7 @@ export function App() {
         const presentIds = new Set(presentPeople.map((person) => person.id));
         setOnlinePeople((current) => {
           const offlinePeople = current.filter((person) => !presentIds.has(person.id)).map((person) => person.online
-            ? { ...person, online: false, busy: false, waiting: false, lastSeen: 'Offline' }
+            ? { ...person, online: false, busy: false, waiting: false }
             : person);
           const next = [...presentPeople, ...offlinePeople];
           return next;
@@ -645,14 +664,14 @@ export function App() {
         setPeople((current) => current.map((person) => {
           const live = presentById.get(person.id);
           return live
-            ? { ...person, online: true, busy: live.busy, waiting: live.waiting, lastSeen: 'Online' }
-            : person.online ? { ...person, online: false, busy: false, waiting: false, lastSeen: 'Offline' } : person;
+            ? { ...person, online: true, busy: live.busy, waiting: live.waiting }
+            : person.online ? { ...person, online: false, busy: false, waiting: false } : person;
         }));
         const activePeerId = activeChatTargetRef.current;
         if (activePeerId !== undefined) {
           const liveActivePeer = presentById.get(activePeerId);
           setChatPeer((current) => current?.id === activePeerId
-            ? { ...current, online: Boolean(liveActivePeer), busy: false, lastSeen: liveActivePeer ? 'Online' : 'Offline' }
+            ? { ...current, online: Boolean(liveActivePeer), busy: false }
             : current);
         }
         setDirectoryError('');
