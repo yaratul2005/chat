@@ -25,3 +25,6 @@ moderation-reports.jsonl
 .vscode/
 .idea/
 **/profile-avatars/
+# Licensed user avatar artwork is supplied locally, not redistributed in Git.
+/frontend/public/profile/Userpics/
+/frontend/public/profile/__MACOSX/

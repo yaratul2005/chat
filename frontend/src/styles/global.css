@@ -66,6 +66,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .profile-verification-modal .profile-form-actions .primary-button { min-height: 44px; }
 .profile-page-loading { min-height: 180px; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--muted); }
 .profile-page-spinner { width: 21px; height: 21px; border: 2px solid var(--line); border-top-color: var(--text); border-radius: 50%; animation: boot-spin 700ms linear infinite; }
+.profile-avatar-selection-copy h2 { margin: 0; font-size: 15px; }
+.profile-avatar-selection-copy p, .profile-avatar-mode-note { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+.profile-avatar-mode-note { margin-top: 12px; }
+.profile-avatar-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 9px; margin-top: 15px; }
+.profile-avatar-choice { width: 100%; aspect-ratio: 1; display: grid; place-items: center; padding: 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 50%; background: var(--surface); cursor: pointer; transition: border-color var(--fast), box-shadow var(--fast), transform var(--fast); }
+.profile-avatar-choice img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.profile-avatar-choice:hover:not(:disabled) { transform: translateY(-2px); border-color: var(--accent); }
+.profile-avatar-choice-selected { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.profile-avatar-choice:disabled { opacity: .6; cursor: wait; }
 .profile-photo-section { display: flex; align-items: center; gap: 20px; }
 .profile-photo-preview { position: relative; width: 96px; height: 96px; flex: 0 0 96px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 50%; color: var(--on-panel); background: var(--panel); font-size: 32px; font-weight: 700; }
 .profile-photo-preview img { width: 100%; height: 100%; object-fit: cover; }
@@ -374,6 +383,8 @@ body:has(.message-alert) .toast { bottom: 102px; }
   .profile-email-section { gap: 9px; }
   .profile-email-section > div { flex-basis: 100%; }
   .profile-edit-lock { font-size: 11px; }
+  .profile-avatar-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+  .profile-avatar-choice { padding: 3px; }
   .profile-verification-modal { padding: 26px 20px; }
   .profile-photo-section { align-items: flex-start; gap: 13px; }
   .profile-photo-preview { width: 72px; height: 72px; flex-basis: 72px; font-size: 25px; }

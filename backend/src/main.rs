@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::{AsyncBufReadExt, AsyncWriteExt}, sync::{mpsc, Mutex}};
@@ -36,6 +36,14 @@ type UserId = u64;
 type Tx = mpsc::Sender<ServerEvent>;
 const SESSION_TTL_SECONDS: u64 = 29 * 24 * 60 * 60;
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+const PROFILE_AVATAR_CATALOG: &str = include_str!("../../shared/profile-avatar-catalog.json");
+static PROFILE_AVATAR_FILES: OnceLock<Vec<String>> = OnceLock::new();
+
+fn profile_avatar_files() -> &'static [String] {
+    PROFILE_AVATAR_FILES.get_or_init(|| {
+        serde_json::from_str(PROFILE_AVATAR_CATALOG).expect("embedded profile avatar catalog must be valid JSON")
+    }).as_slice()
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -124,6 +132,8 @@ struct Profile {
     #[serde(default)]
     avatar_version: u64,
     #[serde(default)]
+    avatar_id: Option<u16>,
+    #[serde(default)]
     google_verified: bool,
     age: u8,
     gender: String,
@@ -144,6 +154,7 @@ struct PublicProfile {
     bio: String,
     relationship: String,
     avatar_version: u64,
+    avatar_id: Option<u16>,
     online: bool,
     google_verified: bool,
 }
@@ -378,6 +389,11 @@ struct UpdateProfileRequest {
     display_name: String,
     bio: String,
     relationship: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateProfileAvatarRequest {
+    avatar_id: u16,
 }
 
 fn default_report_status() -> String { "open".to_string() }
@@ -1041,6 +1057,7 @@ async fn main() {
         .route("/api/v1/auth/google/start", post(google_oauth_start))
         .route("/api/v1/auth/google/callback", get(google_oauth_callback))
         .route("/api/v1/me/profile", put(update_profile_details))
+        .route("/api/v1/me/avatar-preset", put(update_profile_avatar_preset))
         .route("/api/v1/users/{user_id}/avatar", get(get_profile_avatar))
         .route("/api/v1/users/{user_id}/profile", get(get_public_profile))
         .route("/api/v1/users", get(list_users))
@@ -1619,7 +1636,7 @@ async fn create_session(
 
     let now = Instant::now();
     let country = request_country(&headers, &state);
-    let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, google_verified: pending_google_signup.is_some(), age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
+    let profile = Profile { id: user_id, display_name: username.clone(), username, bio: String::new(), relationship: String::new(), avatar_version: 0, avatar_id: Some(random_profile_avatar_id()?), google_verified: pending_google_signup.is_some(), age: input.age, gender: gender.to_string(), country, online: true, busy: false, waiting: false };
     let expires_at = DateTime::from_millis(unix_now_millis().saturating_add((SESSION_TTL_SECONDS * 1000) as i64));
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     let ip_ciphertext = state.ip_encryption_key.as_ref().and_then(|key| encrypt_ip(&request_ip_address, key));
@@ -1997,8 +2014,33 @@ async fn update_profile_details(
     profile.display_name = display_name.to_string();
     profile.bio = bio.to_string();
     profile.relationship = relationship.to_string();
-    persist_session_profile(&state, &token_hash, profile.clone()).await?;
+    persist_session_profile(&state, &token_hash, profile.clone(), false).await?;
     Ok(Json(json!({ "user": profile })))
+}
+
+async fn update_profile_avatar_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateProfileAvatarRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state)?;
+    if input.avatar_id as usize >= profile_avatar_files().len() {
+        return Err(ApiError::bad_request("invalid_avatar", "Choose an avatar from the available collection."));
+    }
+    let token_hash = bound_session_hash(&headers, &state).await.ok_or_else(ApiError::unauthorized)?;
+    let current = authenticated_profile(&headers, &state).await?;
+    if current.avatar_id == Some(input.avatar_id) && current.avatar_version == 0 {
+        return Ok(Json(json!({ "user": current })));
+    }
+    let mut updated = current.clone();
+    updated.avatar_id = Some(input.avatar_id);
+    updated.avatar_version = 0;
+    persist_session_profile(&state, &token_hash, updated.clone(), true).await?;
+    if current.avatar_version > 0 {
+        let path = state.profile_avatar_dir.join(format!("{}-{}.jpg", current.id, current.avatar_version));
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(Json(json!({ "user": updated })))
 }
 
 async fn upload_profile_avatar(
@@ -2059,7 +2101,7 @@ async fn upload_profile_avatar(
     tokio::fs::write(&file_path, jpeg).await.map_err(|_| ApiError::storage_unavailable())?;
     let mut updated = current.clone();
     updated.avatar_version = version;
-    if let Err(error) = persist_session_profile(&state, &token_hash, updated.clone()).await {
+    if let Err(error) = persist_session_profile(&state, &token_hash, updated.clone(), false).await {
         let _ = tokio::fs::remove_file(file_path).await;
         return Err(error);
     }
@@ -2079,7 +2121,7 @@ async fn delete_profile_avatar(
     let current = authenticated_profile(&headers, &state).await?;
     let mut updated = current.clone();
     updated.avatar_version = 0;
-    persist_session_profile(&state, &token_hash, updated.clone()).await?;
+    persist_session_profile(&state, &token_hash, updated.clone(), false).await?;
     if current.avatar_version > 0 {
         let path = state.profile_avatar_dir.join(format!("{}-{}.jpg", current.id, current.avatar_version));
         let _ = tokio::fs::remove_file(path).await;
@@ -2111,18 +2153,20 @@ async fn get_profile_avatar(
     Ok(response)
 }
 
-async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Profile) -> Result<(), ApiError> {
+async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Profile, allow_guest_avatar_change: bool) -> Result<(), ApiError> {
     let profile_document = mongodb::bson::to_bson(&profile).map_err(|_| ApiError::storage_unavailable())?;
     let mongo = state.mongo.as_ref().ok_or_else(ApiError::storage_unavailable)?;
     let previous = {
         let mut guard = state.inner.lock().await;
         let session = guard.sessions.get_mut(token_hash).ok_or_else(ApiError::unauthorized)?;
-        if session.google_sub.is_none() {
+        let guest_avatar_change_only = allow_guest_avatar_change && guest_avatar_selection_only(&session.profile, &profile);
+        if session.google_sub.is_none() && !guest_avatar_change_only {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "google_verification_required", "Connect a verified Google account before changing profile details."));
         }
         if session.profile.username != profile.username || session.profile.age != profile.age || session.profile.gender != profile.gender {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "profile_fields_locked", "Username, age, and gender cannot be changed after account creation."));
         }
+
         let previous = session.profile.clone();
         session.profile = profile.clone();
         previous
@@ -2136,6 +2180,29 @@ async fn persist_session_profile(state: &AppState, token_hash: &str, profile: Pr
     let mut guard = state.inner.lock().await;
     broadcast_presence(&mut guard);
     Ok(())
+}
+
+fn guest_avatar_selection_only(current: &Profile, updated: &Profile) -> bool {
+    current.id == updated.id
+        && current.username == updated.username
+        && current.display_name == updated.display_name
+        && current.bio == updated.bio
+        && current.relationship == updated.relationship
+        && current.age == updated.age
+        && current.gender == updated.gender
+        && current.country == updated.country
+        && current.google_verified == updated.google_verified
+        && (current.avatar_id != updated.avatar_id || current.avatar_version != updated.avatar_version)
+}
+
+fn random_profile_avatar_id() -> Result<u16, ApiError> {
+    let avatar_count = profile_avatar_files().len();
+    if avatar_count == 0 || avatar_count > u16::MAX as usize {
+        return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "avatar_unavailable", "Profile avatars are temporarily unavailable."));
+    }
+    let mut bytes = [0u8; 2];
+    random_fill(&mut bytes).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "session_error", "Could not choose a profile avatar."))?;
+    Ok((u16::from_be_bytes(bytes) as usize % avatar_count) as u16)
 }
 
 async fn update_me(
@@ -2246,6 +2313,7 @@ async fn get_public_profile(
         bio: profile.bio.clone(),
         relationship: profile.relationship.clone(),
         avatar_version: profile.avatar_version,
+        avatar_id: profile.avatar_id,
         online: guard.clients.values().any(|client| client.user_id == user_id),
         google_verified: true,
     };
@@ -3027,7 +3095,7 @@ fn instant_from_epoch_millis(timestamp: i64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_chat_target, append_chat_message, consume_rate_limit, immutable_username, page_chat_history, read_chat_history_file, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEntry, ClientEvent, ReportRequest, StoredChatMessage};
+    use super::{active_chat_target, append_chat_message, consume_rate_limit, guest_avatar_selection_only, immutable_username, page_chat_history, profile_avatar_files, random_profile_avatar_id, read_chat_history_file, request_country, request_ip_hash, validate_username, AppState, ChatState, ClientEntry, ClientEvent, Profile, ReportRequest, StoredChatMessage};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -3047,6 +3115,48 @@ mod tests {
         assert_eq!(immutable_username("ratul", None).unwrap(), "ratul");
         assert_eq!(immutable_username("ratul", Some(" ")).unwrap(), "ratul");
         assert_eq!(immutable_username("ratul", Some("new_name")).unwrap_err().code, "username_locked");
+    }
+
+    #[test]
+    fn profile_avatar_catalog_contains_unique_svg_filenames() {
+        let files = profile_avatar_files();
+        let unique_files = files.iter().collect::<HashSet<_>>();
+        assert_eq!(files.len(), 95);
+        assert_eq!(files.len(), unique_files.len());
+        assert!(files.iter().all(|file| file.ends_with(".svg") && !file.contains('/') && !file.contains('\\')));
+    }
+
+    #[test]
+    fn random_profile_avatar_ids_fit_the_shared_catalog() {
+        for _ in 0..32 {
+            assert!((random_profile_avatar_id().unwrap() as usize) < profile_avatar_files().len());
+        }
+    }
+
+    #[test]
+    fn guests_can_change_only_their_avatar_selection() {
+        let current = Profile {
+            id: 1,
+            username: "guest1".to_string(),
+            display_name: "Guest".to_string(),
+            bio: String::new(),
+            relationship: String::new(),
+            avatar_version: 0,
+            avatar_id: Some(0),
+            google_verified: false,
+            age: 25,
+            gender: "Male".to_string(),
+            country: "US".to_string(),
+            online: true,
+            busy: false,
+            waiting: false,
+        };
+        let mut avatar_update = current.clone();
+        avatar_update.avatar_id = Some(1);
+        assert!(guest_avatar_selection_only(&current, &avatar_update));
+
+        avatar_update.display_name = "Changed name".to_string();
+        assert!(!guest_avatar_selection_only(&current, &avatar_update));
     }
 
     #[test]

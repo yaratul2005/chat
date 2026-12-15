@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { profileAvatarCount, profileAvatarUrl, resolveProfileAvatarId } from './profileAvatars';
 
 type Relationship = 'Single' | 'Taken' | 'Complicated';
-type Profile = { id: number; username: string; display_name?: string; age: number; gender: string; country?: string; bio?: string; relationship?: string; avatar_version?: number; email?: string; google_linked?: boolean; google_verified?: boolean; online?: boolean };
+type Profile = { id: number; username: string; display_name?: string; age: number; gender: string; country?: string; bio?: string; relationship?: string; avatar_version?: number; avatar_id?: number | null; email?: string; google_linked?: boolean; google_verified?: boolean; online?: boolean };
 type ApiResult = { user?: Profile; username?: string; email?: string; google_linked?: boolean; authorization_url?: string; error?: { message?: string; code?: string } };
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
@@ -54,7 +55,8 @@ function OwnProfilePage() {
   const [verificationOpen, setVerificationOpen] = useState(false);
   const [oauthMessage, setOauthMessage] = useState('');
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
-  const [removeAvatar, setRemoveAvatar] = useState(false);
+  const [selectedAvatarId, setSelectedAvatarId] = useState(0);
+  const [usePresetAvatar, setUsePresetAvatar] = useState(true);
   const [previewUrl, setPreviewUrl] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -114,6 +116,8 @@ function OwnProfilePage() {
         setBio(user.bio ?? '');
         setEmail(user.email ?? '');
         setGoogleLinked(user.google_linked === true);
+        setSelectedAvatarId(resolveProfileAvatarId(user.id, user.avatar_id));
+        setUsePresetAvatar(!user.avatar_version);
         if (user.relationship === 'Single' || user.relationship === 'Taken' || user.relationship === 'Complicated') setRelationship(user.relationship);
         setError('');
       })
@@ -141,23 +145,37 @@ function OwnProfilePage() {
       return;
     }
     setAvatarFile(file);
-    setRemoveAvatar(false);
+    setUsePresetAvatar(false);
   }
 
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!googleLinked) { setVerificationOpen(true); return; }
+    if (!profile) return;
+    const savedAvatarId = resolveProfileAvatarId(profile.id, profile.avatar_id);
+    const avatarChoiceChanged = usePresetAvatar
+      ? Boolean(profile.avatar_version) || selectedAvatarId !== savedAvatarId
+      : Boolean(avatarFile);
+    if (!googleLinked && !avatarChoiceChanged) { setVerificationOpen(true); return; }
     setError('');
     setSaving(true);
     try {
-      const detailsResponse = await fetch('/api/v1/me/profile', {
-        method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ display_name: displayName, bio, relationship }),
-      });
-      const details = await responseData(detailsResponse);
-      if (!detailsResponse.ok) throw new Error(details.error?.message ?? 'Could not save your profile details.');
+      if (googleLinked) {
+        const detailsResponse = await fetch('/api/v1/me/profile', {
+          method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ display_name: displayName, bio, relationship }),
+        });
+        const details = await responseData(detailsResponse);
+        if (!detailsResponse.ok) throw new Error(details.error?.message ?? 'Could not save your profile details.');
+      }
 
-      if (avatarFile) {
+      if (usePresetAvatar && avatarChoiceChanged) {
+        const avatarResponse = await fetch('/api/v1/me/avatar-preset', {
+          method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ avatar_id: selectedAvatarId }),
+        });
+        const avatarResult = await responseData(avatarResponse);
+        if (!avatarResponse.ok) throw new Error(avatarResult.error?.message ?? 'Your avatar could not be updated.');
+      } else if (avatarFile) {
         setUploadProgress(0);
         try {
           await uploadAvatar(avatarFile, setUploadProgress);
@@ -165,10 +183,6 @@ function OwnProfilePage() {
           setUploadError(reason instanceof Error ? reason.message : 'The photo could not be uploaded.');
           return;
         }
-      } else if (removeAvatar) {
-        const avatarResponse = await fetch('/api/v1/me/avatar', { method: 'DELETE', credentials: 'same-origin' });
-        const avatarResult = await responseData(avatarResponse);
-        if (!avatarResponse.ok) throw new Error(avatarResult.error?.message ?? 'Your details were saved, but the photo could not be removed.');
       }
       window.location.assign('/chat?profile_updated=1');
     } catch (reason) {
@@ -197,7 +211,11 @@ function OwnProfilePage() {
   }
 
   const currentAvatar = profile?.avatar_version ? `/api/v1/users/${profile.id}/avatar?v=${profile.avatar_version}` : '';
-  const avatarSource = previewUrl || (removeAvatar ? '' : currentAvatar);
+  const savedAvatarId = profile ? resolveProfileAvatarId(profile.id, profile.avatar_id) : 0;
+  const avatarChoiceChanged = profile && (usePresetAvatar
+    ? Boolean(profile.avatar_version) || selectedAvatarId !== savedAvatarId
+    : Boolean(avatarFile));
+  const avatarSource = usePresetAvatar ? profileAvatarUrl(selectedAvatarId) : previewUrl || currentAvatar;
 
   return <main className="profile-page">
     <header className="profile-page-header">
@@ -207,12 +225,25 @@ function OwnProfilePage() {
     <div className="profile-page-content">
       <div className="profile-page-heading"><span className="eyebrow">YOUR ACCOUNT</span><h1>Your profile</h1><p>Connect Google to share your public profile with signed-in users. Your email remains private.</p></div>
       {loading ? <section className="profile-page-card profile-page-loading" role="status"><span className="profile-page-spinner" /><span>Loading your profile…</span></section> : profile ? <form ref={profileFormRef} className="profile-page-card" onSubmit={saveProfile}>
-        <section className="profile-email-section" aria-labelledby="email-status-title"><div><h2 id="email-status-title">Google account</h2><p>{googleLinked ? <>Connected as <strong>{email}</strong></> : 'Connect Google to unlock profile editing.'}</p></div><span className={`email-status-pill${googleLinked ? ' email-status-verified' : ''}`}>{googleLinked ? 'Connected' : 'Not connected'}</span><button className="profile-secondary-button" type="button" disabled={googleLinked} onClick={() => { setError(''); setOauthMessage(''); setVerificationOpen(true); }}>{googleLinked ? 'Google connected' : <><img className="google-button-icon" src="/google.svg" alt="" />Connect Google</>}</button></section>
+        <section className="profile-email-section" aria-labelledby="email-status-title"><div><h2 id="email-status-title">Google account</h2><p>{googleLinked ? <>Connected as <strong>{email}</strong></> : 'Connect Google to edit your name, bio, relationship status, and upload a custom photo.'}</p></div><span className={`email-status-pill${googleLinked ? ' email-status-verified' : ''}`}>{googleLinked ? 'Connected' : 'Not connected'}</span><button className="profile-secondary-button" type="button" disabled={googleLinked} onClick={() => { setError(''); setOauthMessage(''); setVerificationOpen(true); }}>{googleLinked ? 'Google connected' : <><img className="google-button-icon" src="/google.svg" alt="" />Connect Google</>}</button></section>
+        <div className="profile-form-divider" />
+        <section className="profile-avatar-selection" aria-labelledby="avatar-picker-title">
+          <div className="profile-avatar-selection-copy"><h2 id="avatar-picker-title">Choose your avatar</h2><p>Your avatar is randomly selected when you join. Pick a different one whenever you like.</p></div>
+          {!usePresetAvatar && <p className="profile-avatar-mode-note">Your custom photo is active. Choose an avatar below to switch back.</p>}
+          <div className="profile-avatar-grid" role="group" aria-label="Available profile avatars">
+            {Array.from({ length: profileAvatarCount }, (_, avatarId) => {
+              const imageUrl = profileAvatarUrl(avatarId);
+              return imageUrl ? <button key={avatarId} className={`profile-avatar-choice${usePresetAvatar && selectedAvatarId === avatarId ? ' profile-avatar-choice-selected' : ''}`} type="button" aria-label={`Choose avatar ${avatarId + 1}`} aria-pressed={usePresetAvatar && selectedAvatarId === avatarId} disabled={saving} onClick={() => { setSelectedAvatarId(avatarId); setUsePresetAvatar(true); setAvatarFile(null); }}>
+                <img src={imageUrl} alt="" loading="lazy" decoding="async" />
+              </button> : null;
+            })}
+          </div>
+        </section>
         <div className="profile-form-divider" />
         <div className="profile-edit-area">
           <section className="profile-photo-section" aria-labelledby="photo-title">
             <div className="profile-photo-preview">{avatarSource ? <img src={avatarSource} alt="Profile preview" /> : <span aria-hidden="true">{(displayName || profile.username).slice(0, 1).toUpperCase()}</span>}{uploadProgress !== null && <div className="profile-upload-progress" role="progressbar" aria-label="Profile photo upload progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><svg viewBox="0 0 42 42" aria-hidden="true"><circle className="profile-upload-track" cx="21" cy="21" r="17" /><circle className="profile-upload-value" cx="21" cy="21" r="17" strokeDasharray="107" strokeDashoffset={107 - (107 * uploadProgress) / 100} /></svg><span>{uploadProgress}%</span></div>}</div>
-            <div className="profile-photo-copy"><h2 id="photo-title">Profile photo</h2><p>Use a JPEG, PNG, or WebP image under 2 MB.</p><div className="profile-photo-actions"><label className={`profile-secondary-button${!googleLinked ? ' profile-button-disabled' : ''}`} htmlFor="profile-avatar">Choose image<input id="profile-avatar" type="file" accept="image/jpeg,image/png,image/webp" disabled={!googleLinked} onChange={(event) => { chooseAvatar(event.currentTarget.files?.[0]); event.currentTarget.value = ''; }} /></label>{(profile.avatar_version || avatarFile) && <button type="button" className="profile-text-button" disabled={!googleLinked} onClick={() => { setAvatarFile(null); setRemoveAvatar(true); }}>Remove photo</button>}</div></div>
+            <div className="profile-photo-copy"><h2 id="photo-title">Custom photo</h2><p>Google-connected accounts can upload a JPEG, PNG, or WebP image under 2 MB.</p><div className="profile-photo-actions"><label className={`profile-secondary-button${!googleLinked ? ' profile-button-disabled' : ''}`} htmlFor="profile-avatar">Choose image<input id="profile-avatar" type="file" accept="image/jpeg,image/png,image/webp" disabled={!googleLinked} onChange={(event) => { chooseAvatar(event.currentTarget.files?.[0]); event.currentTarget.value = ''; }} /></label>{(profile.avatar_version || avatarFile) && <button type="button" className="profile-text-button" disabled={!googleLinked || saving} onClick={() => { setAvatarFile(null); setUsePresetAvatar(true); }}>Use selected avatar</button>}</div></div>
           </section>
           <div className="profile-form-divider" />
           <label className="profile-field-label" htmlFor="display-name">Display name</label>
@@ -225,9 +256,9 @@ function OwnProfilePage() {
         </div>
         {error && <p className="profile-page-error" role="alert">{error}</p>}
         {oauthMessage && <p className={`profile-page-${googleLinked ? 'success' : 'error'}`} role="status">{oauthMessage}</p>}
-        <div className="profile-form-actions"><a href="/chat">Cancel</a><button className="primary-button" type="submit" disabled={saving || (googleLinked && !relationship)}>{saving ? uploadProgress === null ? 'Saving…' : `Uploading ${uploadProgress}%` : googleLinked ? 'Save profile' : 'Connect Google'}</button></div>
+        <div className="profile-form-actions"><a href="/chat">Cancel</a><button className="primary-button" type="submit" disabled={saving || (googleLinked && !relationship)}>{saving ? uploadProgress === null ? 'Saving…' : `Uploading ${uploadProgress}%` : googleLinked ? 'Save profile' : avatarChoiceChanged ? 'Save avatar' : 'Connect Google'}</button></div>
       </form> : <section className="profile-page-card profile-page-error-state"><h2>Profile unavailable</h2><p>{error || 'We could not load your account.'}</p><a className="primary-button" href="/chat">Return to chat</a></section>}
-      <p className="profile-page-footnote">Your username, age, and gender stay locked to protect your account identity. Once Google is connected, your display name, photo, bio, relationship status, and these profile details can be viewed by other signed-in users.</p>
+      <p className="profile-page-footnote">Your selected avatar appears in chat. Your username, age, and gender stay fixed. Connecting Google makes your display name, custom photo, bio, and relationship status available on your public profile.</p>
     </div>
     {verificationOpen && <div className="modal-backdrop profile-verification-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !googleBusy) setVerificationOpen(false); }}><section className="modal-card profile-verification-modal" role="dialog" aria-modal="true" aria-labelledby="verification-title"><button className="modal-close icon-button" type="button" aria-label="Close Google connection" disabled={googleBusy} onClick={() => setVerificationOpen(false)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="profile-verification-icon google-icon"><img src="/google.svg" alt="" /></span><span className="eyebrow">ACCOUNT SECURITY</span><h2 id="verification-title">Connect your Google account</h2><p>Use a Google account with a verified email to unlock profile edits. StrangerChat receives your Google account ID and email address only; it does not get access to Gmail or Drive.</p>{oauthMessage && <p className="profile-page-error" role="alert">{oauthMessage}</p>}<div className="profile-form-actions"><button className="profile-text-button" type="button" disabled={googleBusy} onClick={() => setVerificationOpen(false)}>Cancel</button><button className="primary-button google-continue-button" type="button" disabled={googleBusy} onClick={beginGoogleOAuth}><img src="/google.svg" alt="" />{googleBusy ? 'Connecting…' : 'Continue with Google'}</button></div><p className="profile-page-footnote">Connecting Google verifies this profile. It does not restore an anonymous chat session if that session expires.</p></section></div>}
     {uploadError && <div className="modal-backdrop profile-upload-error-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUploadError(''); }}><section className="modal-card profile-upload-error-modal" role="alertdialog" aria-modal="true" aria-labelledby="upload-error-title" aria-describedby="upload-error-description"><button className="modal-close icon-button" type="button" aria-label="Close upload error" onClick={() => setUploadError('')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><span className="eyebrow">PHOTO NOT UPDATED</span><h2 id="upload-error-title">Upload didn’t finish</h2><p id="upload-error-description">{uploadError} Your other profile details were saved. Your selected photo is still available to retry.</p><div className="profile-form-actions"><button className="secondary-button" type="button" onClick={() => setUploadError('')}>Close</button><button className="primary-button" type="button" onClick={() => { setUploadError(''); profileFormRef.current?.requestSubmit(); }}>Retry upload</button></div></section></div>}
@@ -263,7 +294,7 @@ function PublicProfilePage({ userId }: { userId: string }) {
   }, [userId]);
 
   const country = profile?.country && profile.country !== 'ZZ' ? profile.country : '';
-  const avatar = profile?.avatar_version ? `/api/v1/users/${profile.id}/avatar?v=${profile.avatar_version}` : '';
+  const avatar = profile?.avatar_version ? `/api/v1/users/${profile.id}/avatar?v=${profile.avatar_version}` : profile ? profileAvatarUrl(resolveProfileAvatarId(profile.id, profile.avatar_id)) : '';
 
   return <main className="profile-page">
     <header className="profile-page-header">

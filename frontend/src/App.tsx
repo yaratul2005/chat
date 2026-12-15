@@ -3,6 +3,7 @@ import emojiFlags from 'emoji-flags';
 import { House, LifeBuoy, Menu, MessageCircle, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
 import { trackGuestSessionCreated } from './analytics';
+import { profileAvatarUrl, resolveProfileAvatarId } from './profileAvatars';
 
 const EmojiPicker = lazy(() => import('emoji-picker-react'));
 
@@ -10,11 +11,11 @@ type Gender = 'Male' | 'Female';
 type Message = { id: number; text: string; from: 'me' | 'them'; time: string; timestampMs?: number; read?: boolean; clientId?: string; sending?: boolean; failed?: boolean; uncertain?: boolean; delivered?: boolean; retryOnReconnect?: boolean };
 type Person = {
   id: number; name: string; username: string; age: number; gender: Gender; country: string; countryCode: string; bio: string; relationship: string;
-  avatarVersion: number; googleVerified: boolean;
+  avatarVersion: number; avatarId: number; googleVerified: boolean;
   online: boolean; busy: boolean; waiting: boolean; color: string; interests: string[]; lastSeen: string; unread: number;
   messages: Message[];
 };
-type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; google_verified?: boolean; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
+type ServerProfile = { id: number; username: string; display_name?: string; bio?: string; relationship?: string; avatar_version?: number; avatar_id?: number | null; google_verified?: boolean; age: number; gender: Gender; country: string; online: boolean; busy: boolean; waiting: boolean; unread?: boolean };
 const COMPOSER_SUGGESTIONS_DISMISSED_KEY = 'strangerchat-composer-suggestions-dismissed';
 
 function lastConversationKey(userId: number) {
@@ -35,7 +36,7 @@ async function readApiJson<T>(response: Response): Promise<T> {
 function toPerson(profile: ServerProfile): Person {
   const country = profile.country === 'ZZ' ? undefined : emojiFlags.countryCode(profile.country);
   return {
-    id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0, googleVerified: profile.google_verified === true,
+    id: profile.id, name: profile.display_name?.trim() || profile.username, username: profile.username, age: profile.age, gender: profile.gender, bio: profile.bio ?? '', relationship: profile.relationship ?? '', avatarVersion: profile.avatar_version ?? 0, avatarId: resolveProfileAvatarId(profile.id, profile.avatar_id), googleVerified: profile.google_verified === true,
     country: profile.country === 'ZZ' ? 'Unknown' : country?.name ?? profile.country, countryCode: profile.country,
     online: profile.online, busy: profile.busy, waiting: profile.waiting, color: 'slate', interests: [], lastSeen: profile.online ? 'Online' : 'Offline', unread: profile.unread ? 1 : 0, messages: [],
   };
@@ -97,8 +98,12 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
 }
 
-function Avatar({ person, small = false }: { person: Pick<Person, 'id' | 'name' | 'color' | 'online' | 'avatarVersion'>; small?: boolean }) {
-  return <span className={`avatar avatar-${person.color}${small ? ' avatar-small' : ''}`} aria-hidden="true">{person.avatarVersion > 0 ? <img src={`/api/v1/users/${person.id}/avatar?v=${person.avatarVersion}`} alt="" /> : person.name.slice(0, 1)}{!small && <i className={person.online ? 'presence online' : 'presence'} />}</span>;
+function Avatar({ person, small = false }: { person: Pick<Person, 'id' | 'name' | 'color' | 'online' | 'avatarVersion' | 'avatarId'>; small?: boolean }) {
+  const [failedUrl, setFailedUrl] = useState('');
+  const uploadedUrl = person.avatarVersion > 0 ? `/api/v1/users/${person.id}/avatar?v=${person.avatarVersion}` : '';
+  const presetUrl = profileAvatarUrl(person.avatarId) ?? '';
+  const imageUrl = uploadedUrl && failedUrl !== uploadedUrl ? uploadedUrl : presetUrl && failedUrl !== presetUrl ? presetUrl : '';
+  return <span className={`avatar avatar-${person.color}${small ? ' avatar-small' : ''}`} aria-hidden="true">{imageUrl ? <img src={imageUrl} alt="" onError={() => setFailedUrl(imageUrl)} /> : person.name.slice(0, 1)}{!small && <i className={person.online ? 'presence online' : 'presence'} />}</span>;
 }
 
 function EmojiPickerControl({ dark, disabled, onSelect }: { dark: boolean; disabled: boolean; onSelect: (emoji: string) => void }) {
@@ -467,12 +472,17 @@ export function App() {
   const directoryPeople = filterInbox ? people : onlinePeople;
   const selectedPerson = directoryPeople.find((person) => person.id === activeId) ?? directoryPeople[0] ?? {
     id: 0, name: 'StrangerChat', username: '', age: 0, gender: 'Female' as Gender, country: '—', countryCode: '—', bio: '', relationship: '', online: false, busy: false, waiting: false,
-    avatarVersion: 0, googleVerified: false, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
+    avatarVersion: 0, avatarId: 0, googleVerified: false, color: 'slate', interests: [], lastSeen: '', unread: 0, messages: [],
   };
   const activePerson: Person = directChatOpen
     ? { ...(chatPeer ?? selectedPerson), messages: chatMessages, online: (chatPeer ?? selectedPerson).online }
     : selectedPerson;
   const activeCountryFlag = countryFlagUrl(activePerson.countryCode);
+  const sessionAvatarSource = sessionUser
+    ? sessionUser.avatar_version
+      ? `/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`
+      : profileAvatarUrl(resolveProfileAvatarId(sessionUser.id, sessionUser.avatar_id))
+    : undefined;
   const conversationStatusLabel = !directChatOpen
     ? 'Select a user from the directory'
     : chatStatus === 'connected'
@@ -958,11 +968,11 @@ export function App() {
       </nav>
       <div className="rail-bottom">
         <button className="rail-button theme-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /><span>Theme</span></button>
-        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionUser?.avatar_version ? <img src={`/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
+        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionAvatarSource ? <img src={sessionAvatarSource} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
       </div>
       <div className="rail-mobile-actions">
         <button className="icon-button" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'sun' : 'moon'} /></button>
-        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionUser?.avatar_version ? <img src={`/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
+        <button className="profile-avatar" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionAvatarSource ? <img src={sessionAvatarSource} alt="" /> : (sessionUser?.display_name?.trim() || profileName || 'Y')[0].toUpperCase()}</button>
       </div>
     </aside>
 
@@ -1010,7 +1020,7 @@ export function App() {
     <div className={`mobile-dock${hasSentMessage ? ' has-user-message' : ''}`}>
       <nav className={`mobile-bottom-nav mobile-dock-view${filterInbox ? ' mobile-bottom-nav-inbox' : ''}${mobileComposerMode ? ' mobile-dock-view-hidden' : ''}`} aria-label="Mobile navigation" aria-hidden={mobileComposerMode} inert={mobileComposerMode}>
         <svg className="mobile-nav-surface" viewBox="0 0 360 64" preserveAspectRatio="none" aria-hidden="true"><path d="M32 0h98c21 0 23 25 50 25s29-25 50-25h98a32 32 0 0 1 32 32v0a32 32 0 0 1-32 32H32A32 32 0 0 1 0 32v0A32 32 0 0 1 32 0Z" /></svg>
-        <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionUser?.avatar_version ? <img src={`/api/v1/users/${sessionUser.id}/avatar?v=${sessionUser.avatar_version}`} alt="" aria-hidden="true" decoding="async" /> : <UserRound size={20} strokeWidth={1.8} aria-hidden="true" />}</button>
+        <button className="mobile-nav-item mobile-nav-profile" onClick={() => window.location.assign('/profile')} aria-label="Open your profile">{sessionAvatarSource ? <img src={sessionAvatarSource} alt="" aria-hidden="true" decoding="async" /> : <UserRound size={20} strokeWidth={1.8} aria-hidden="true" />}</button>
         <button className={`mobile-nav-item mobile-nav-inbox${filterInbox ? ' mobile-nav-active' : ''}`} onClick={() => { setSection('inbox'); setFilterInbox(true); setMobileChatOpen(false); setMobileDockMode('navigation'); }} aria-label={unreadTotal > 0 ? `Inbox, ${unreadTotal} unread conversations` : 'Inbox'} aria-current={filterInbox ? 'page' : undefined}><Icon name="mail" size={20} />{unreadTotal > 0 && <span className={`mobile-nav-badge${inboxHasNewMessage ? ' mobile-nav-badge-new' : ''}`}>{unreadTotal > 9 ? '9+' : unreadTotal}</span>}</button>
         <span className="mobile-nav-spacer" aria-hidden="true" />
         <button className="mobile-nav-item mobile-nav-settings" onClick={() => setDark((value) => !value)} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}><Icon name={dark ? 'moon' : 'sun'} size={20} /></button>
