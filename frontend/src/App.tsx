@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type FormE
 import emojiFlags from 'emoji-flags';
 import { House, LifeBuoy, Menu, MessageCircle, UserRound } from 'lucide-react';
 import TurnstileWidget from './components/TurnstileWidget';
-import { createMarketingEventId, trackGuestSessionCreated } from './marketingTracking';
+import { trackGuestSessionCreated } from './analytics';
 
 const EmojiPicker = lazy(() => import('emoji-picker-react'));
 
@@ -881,16 +881,15 @@ export function App() {
     setProfileError('');
     setProfileSaving(true);
     const endpoint = sessionUser ? '/api/v1/me' : '/api/v1/sessions';
-    const metaEventId = sessionUser ? undefined : createMarketingEventId();
     fetch(endpoint, {
       method: sessionUser ? 'PUT' : 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true, ...(metaEventId ? { meta_event_id: metaEventId } : {}), ...(!sessionUser && signupMethod !== 'google-verified' ? { turnstile_token: signupTurnstileToken } : {}) }),
+      body: JSON.stringify({ age: Number(profileAge), username: profileName.trim() || null, gender: profileGender, accepted_terms: true, ...(!sessionUser && signupMethod !== 'google-verified' ? { turnstile_token: signupTurnstileToken } : {}) }),
     }).then(async (response) => {
       const result = await readApiJson<{ user?: ServerProfile; error?: { message?: string } }>(response);
       if (!response.ok || !result.user) throw new Error(result.error?.message ?? 'Could not save your profile.');
-      trackGuestSessionCreated(metaEventId);
+      if (!sessionUser) trackGuestSessionCreated();
       setSessionUser(result.user);
       setProfileName(result.user.username);
       setProfileAge(String(result.user.age));

@@ -1,31 +1,23 @@
 (() => {
   const containerId = 'GTM-5N5M39JN';
-  const metaPixelId = '29571426189184251';
   const consentKey = 'sc-marketing-consent';
   const isAppRoute = /^\/(chat|admin|profile)(\/|$)/.test(window.location.pathname);
   const consent = () => { try { return window.localStorage.getItem(consentKey); } catch { return null; } };
 
-  function loadMetaPixel() {
-    if (window.fbq) return;
-    const fbq = window.fbq = function () {
-      if (fbq.callMethod) fbq.callMethod.apply(fbq, arguments);
-      else fbq.queue.push(arguments);
-    };
-    if (!window._fbq) window._fbq = fbq;
-    fbq.push = fbq;
-    fbq.loaded = true;
-    fbq.version = '2.0';
-    fbq.queue = [];
-    const script = document.createElement('script');
-    script.async = true;
-    script.src = 'https://connect.facebook.net/en_US/fbevents.js';
-    document.head.appendChild(script);
-    fbq('init', metaPixelId);
-    if (!isAppRoute) fbq('track', 'PageView');
+  function clearLegacyMetaCookies() {
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    const hostname = window.location.hostname;
+    for (const name of ['_fbp', '_fbc']) {
+      const expiredCookie = `${name}=; Max-Age=0; Path=/; SameSite=Lax${secure}`;
+      document.cookie = expiredCookie;
+      if (hostname.includes('.') && !/^\d+(?:\.\d+){3}$/.test(hostname)) {
+        document.cookie = `${expiredCookie}; Domain=${hostname}`;
+        document.cookie = `${expiredCookie}; Domain=.${hostname}`;
+      }
+    }
   }
 
   function loadMeasurement() {
-    loadMetaPixel();
     loadTagManager();
   }
 
@@ -58,13 +50,13 @@
     if (document.querySelector('.sc-consent-backdrop')) return;
     const stylesheet = document.createElement('link');
     stylesheet.rel = 'stylesheet';
-    stylesheet.href = '/marketing-consent.css?v=compact-consent-1';
+    stylesheet.href = '/marketing-consent.css?v=google-measurement-1';
     document.head.appendChild(stylesheet);
 
     const backdrop = document.createElement('section');
     backdrop.className = 'sc-consent-backdrop';
     backdrop.setAttribute('aria-label', 'Cookie preferences');
-    backdrop.innerHTML = '<div class="sc-consent-card" role="dialog" aria-modal="false" aria-labelledby="sc-consent-title"><div class="sc-consent-heading"><span class="sc-consent-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3.5 19 6v5.3c0 4.2-2.8 7.3-7 9.2-4.2-1.9-7-5-7-9.2V6l7-2.5Z"/><path d="m9 12 2 2 4-4"/></svg></span><div><p class="sc-consent-kicker">YOUR PRIVACY</p><h2 id="sc-consent-title">Your privacy, your call.</h2></div></div><div class="sc-consent-copy"><p>Allow optional measurement to help us understand visits and new guest sessions. Chat messages and profile details are never shared for ad measurement.</p><details class="sc-consent-details"><summary>What does this include?</summary><p>If allowed, Meta Pixel and Google Tag Manager may receive page views, guest-session sign-ups, and browser, device, or connection details.</p></details><a class="sc-consent-privacy-link" href="/privacy">Read our Privacy Policy</a></div><div class="sc-consent-actions"><button type="button" class="sc-consent-accept">Allow optional <span aria-hidden="true">→</span></button><button type="button" class="sc-consent-reject-link">Not now</button></div></div>';
+    backdrop.innerHTML = '<div class="sc-consent-card" role="dialog" aria-modal="false" aria-labelledby="sc-consent-title"><div class="sc-consent-heading"><span class="sc-consent-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3.5 19 6v5.3c0 4.2-2.8 7.3-7 9.2-4.2-1.9-7-5-7-9.2V6l7-2.5Z"/><path d="m9 12 2 2 4-4"/></svg></span><div><p class="sc-consent-kicker">YOUR PRIVACY</p><h2 id="sc-consent-title">Your privacy, your call.</h2></div></div><div class="sc-consent-copy"><p>Allow optional Google Tag Manager measurement to understand visits and new guest sessions. Chat messages and profile details are not included.</p><details class="sc-consent-details"><summary>What does this include?</summary><p>Google tags configured in our Tag Manager may process page views, guest-session events, and browser or device details.</p></details><a class="sc-consent-privacy-link" href="/privacy">Read our Privacy Policy</a></div><div class="sc-consent-actions"><button type="button" class="sc-consent-accept">Allow optional <span aria-hidden="true">→</span></button><button type="button" class="sc-consent-reject-link">Not now</button></div></div>';
     const closeConsent = (afterClose) => {
       backdrop.classList.remove('is-visible');
       backdrop.classList.add('is-closing');
@@ -90,6 +82,7 @@
   }
 
   function initialize() {
+    clearLegacyMetaCookies();
     if (consent() === 'accepted') loadMeasurement();
     else if (consent() !== 'rejected' && !isAppRoute) showConsent();
     addSettingsLink();
