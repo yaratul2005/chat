@@ -163,8 +163,8 @@ function PersonRow({ person, active, onClick, showPreview = false }: { person: P
   };
   return <div className={`person-row${active ? ' selected' : ''}`} role="listitem" tabIndex={0} aria-current={active ? 'true' : undefined} onClick={activateRow} onKeyDown={openChatOnKeyboard}>
     {person.googleVerified ? <a className="person-profile-avatar" href={profileUrl} aria-label={`View ${person.name}'s profile`} onClick={(event) => event.stopPropagation()}><Avatar person={person} /></a> : <Avatar person={person} />}
-    <span className="person-copy"><span className="person-line"><strong>{person.googleVerified ? <a className="person-profile-name" href={profileUrl} onClick={(event) => event.stopPropagation()}>{person.name}</a> : person.name}</strong><span className="person-age">{person.age}</span></span>
-      <span className="person-subline">{showPreview && latest ? latest.text : <span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span>}</span>
+    <span className="person-copy"><span className="person-line"><strong>{person.googleVerified ? <a className="person-profile-name" href={profileUrl} onClick={(event) => event.stopPropagation()}>{person.name}</a> : person.name}</strong><span className={`gender-mark ${person.gender === 'Male' ? 'gender-male' : 'gender-female'}`} aria-label={person.gender}>{person.gender === 'Male' ? '♂' : '♀'}</span><span className="person-age">{person.age}</span></span>
+      {showPreview && latest && <span className="person-subline">{latest.text}</span>}
       <span className="sr-only">{person.waiting ? 'Waiting' : person.online ? 'Online' : 'Offline'}</span>
     </span>
     {person.unread > 0 && <span className="unread-count" aria-label="Unread conversation">•</span>}

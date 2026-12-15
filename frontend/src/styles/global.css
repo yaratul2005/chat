@@ -563,7 +563,8 @@ body:has(.message-alert) .toast { bottom: 102px; }
 .person-country-tooltip { position: absolute; z-index: 5; top: 50%; right: calc(100% + 9px); padding: 7px 10px; border: 1px solid var(--directory-line); border-radius: var(--radius-full); color: var(--on-panel); background: var(--panel); box-shadow: var(--shadow); font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; opacity: 0; visibility: hidden; transform: translate(4px, -50%); transition: opacity var(--fast), transform var(--fast), visibility var(--fast); pointer-events: none; }
 .person-country-tooltip::after { position: absolute; top: 50%; left: 100%; width: 0; height: 0; border: 5px solid transparent; border-right: 0; border-left-color: var(--panel); content: ''; transform: translateY(-50%); }
 .person-country-toggle:hover .person-country-tooltip, .person-country-toggle:focus-visible .person-country-tooltip, .person-country-toggle.is-open .person-country-tooltip { opacity: 1; visibility: visible; transform: translate(0, -50%); }
-.gender-mark { font-size: 12px; font-weight: 700; }
+.gender-mark { flex: 0 0 auto; font-size: 12px; font-weight: 700; line-height: 1; }
+.person-age { flex: 0 0 auto; }
 .gender-male { color: var(--male); }
 .gender-female { color: var(--female); }
 .avatar { color: var(--avatar-text); background: var(--avatar-fill); border-color: transparent; }
