@@ -26,7 +26,7 @@ For local storage, install MongoDB Community Server on the same VM as a Windows 
 
 Start MongoDB before the Rust backend. Stop the existing backend process, pull the reviewed `main` branch, build the SPA, then build and run the Rust server:
 
-The licensed avatar artwork is intentionally excluded from Git. Before building, privately copy all 95 SVGs from the supplied `Userpics\SVG\Circle` folder into `frontend\public\profile\Userpics\SVG\Circle`; Vite copies them into `dist` for IIS to serve. Do not copy the package or its design files into the repository.
+The licensed avatar artwork is intentionally excluded from Git. Before building, privately copy all 95 SVGs from the supplied `Userpics\SVG\Circle` folder into `frontend\public\profile\Userpics\SVG\Circle`; Vite copies them into `dist` for IIS to serve. The build checks that every cataloged avatar exists and stops with an explicit error if any are missing. Do not copy the package or its design files into the repository.
 
 ```powershell
 cd C:\website

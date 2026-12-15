@@ -6,7 +6,7 @@
   "scripts": {
     "predev": "node scripts/copy-country-flags.mjs",
     "dev": "vite",
-    "build": "node scripts/generate-bangladesh-page.mjs && node scripts/copy-country-flags.mjs && tsc -b && vite build",
+    "build": "node scripts/verify-profile-avatar-assets.mjs && node scripts/generate-bangladesh-page.mjs && node scripts/copy-country-flags.mjs && tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
